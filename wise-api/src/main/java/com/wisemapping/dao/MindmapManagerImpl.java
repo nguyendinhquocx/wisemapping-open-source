@@ -17,6 +17,11 @@
  */
 package com.wisemapping.dao;
 
+import java.io.UncheckedIOException;
+import java.io.IOException;
+import com.wisemapping.util.ZipUtils;
+import com.wisemapping.service.SavedVersion;
+import com.wisemapping.service.MapVersion;
 import com.wisemapping.model.*;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.Query;
@@ -317,6 +322,8 @@ public class MindmapManagerImpl
         if (managed == null) {
             managed = new MindmapSpamInfo();
             managed.setMindmapId(spamInfo.getMindmapId());
+            // The id is mapped with @MapsId: Hibernate takes it from the association, which must be set to persist.
+            managed.setMindmap(entityManager.getReference(Mindmap.class, spamInfo.getMindmapId()));
             entityManager.persist(managed);
         }
         managed.setSpamDetected(spamInfo.isSpamDetected());
@@ -893,15 +900,15 @@ public class MindmapManagerImpl
                     "       OR (s.spamDetected = true AND (s.spamTypeCode IS NULL OR s.spamTypeCode <> :manual)))";
 
     @Override
-    public List<Mindmap> findMindmapsNeedingSpamDetection(Calendar cutoffDate, int currentVersion, int afterId,
+    public List<Integer> findMindmapIdsNeedingSpamDetection(Calendar cutoffDate, int currentVersion, int afterId,
             int limit) {
-        final TypedQuery<Mindmap> query = entityManager.createQuery(
-                "SELECT m FROM com.wisemapping.model.Mindmap m " +
+        final TypedQuery<Integer> query = entityManager.createQuery(
+                "SELECT m.id FROM com.wisemapping.model.Mindmap m " +
                         "LEFT JOIN m.spamInfo s " +
                         "WHERE " + NEEDS_SPAM_DETECTION +
                         "  AND m.id > :afterId " +
                         "ORDER BY m.id ASC",
-                Mindmap.class);
+                Integer.class);
         query.setParameter("cutoffDate", cutoffDate);
         query.setParameter("currentVersion", currentVersion);
         query.setParameter("manual", SpamStrategyType.UNKNOWN);
@@ -1066,6 +1073,23 @@ public class MindmapManagerImpl
         lastModQuery.setParameter("mindmapId", mindmapId);
         List<Calendar> results = lastModQuery.getResultList();
         return results.isEmpty() ? null : results.get(0);
+    }
+
+    @Override
+    @NotNull
+    public Optional<SavedVersion> findSavedVersion(int mindmapId) {
+        final TypedQuery<Object[]> query = entityManager.createQuery(
+                "SELECT x.zippedXml, e.id FROM com.wisemapping.model.Mindmap m " +
+                        "JOIN m.mindmapXml x LEFT JOIN m.lastEditor e WHERE m.id = :mindmapId",
+                Object[].class);
+        query.setParameter("mindmapId", mindmapId);
+        return query.getResultStream().findFirst().map(row -> {
+            try {
+                return new SavedVersion(MapVersion.of(ZipUtils.zipToBytes((byte[]) row[0])), (Integer) row[1]);
+            } catch (IOException e) {
+                throw new UncheckedIOException("The content of map " + mindmapId + " can not be read", e);
+            }
+        });
     }
 
     /**
