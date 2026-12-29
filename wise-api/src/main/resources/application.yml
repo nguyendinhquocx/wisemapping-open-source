@@ -89,6 +89,13 @@ spring:
           cache:
             provider: org.ehcache.jsr107.EhcacheCachingProvider
             uri: classpath:ehcache.xml
+  # The schema: Flyway runs at startup the scripts of db/migration/<database> that the database lacks.
+  flyway:
+    locations: classpath:db/migration/{vendor}
+    # A database from before Flyway has the schema of V1: it is taken as that, and gets the ones after.
+    baseline-on-migrate: true
+    baseline-version: 1
+  # Only the seed data (data-<platform>.sql): the schema is Flyway's.
   sql:
     init:
       mode: always
@@ -269,6 +276,12 @@ app:
   accounts:
     max-inactive: 10  # Maximum total inactive collaborators across all mindmaps
     #corsAllowedOrigins: https://app.wisemapping.com,https://wisemapping.com,https://dev.wisemapping.com,http://localhost:3000
+  # Several people on the same map at once
+  collaboration:
+    # Everybody who can edit a map does it at the same time. With false, one person at a time edits it and the
+    # rest view it. The maps are kept in the memory of the API while they are shared: use one instance only.
+    several-editors: true
+    alone-seconds: 15  # How long a map stays shared once a single tab is left: a reload does not end it
   # Batch task configuration
   batch:
     spam-user-suspension:
@@ -286,7 +299,7 @@ app:
       batch-size: 100  # Number of mindmaps to process in each batch
       startup-enabled: false  # Enable spam detection on application startup (async)
       months-back: 60  # Only process mindmaps created in the last 60 months
-      version: 12  # Current spam detection version - increment this to skip processing mindmaps with higher or equal version
+      version: 13  # Current spam detection version - increment this to skip processing mindmaps with higher or equal version
       # Map content is classified by an Apache OpenNLP model trained on labeled maps (SpamModelTrainer).
       # The model and its threshold ship in the jar; override them here to use a model of your own.
       classifier:
@@ -304,6 +317,7 @@ app:
       #   - Example: Maps between 1-2 years old get all history deleted
       phase1-lower-boundary-years: 2  # Lower boundary for Phase 1 (maps older than this)
       phase1-upper-boundary-years: 1  # Upper boundary for Phase 1 (maps newer than this)
+      #   - Maps older than that keep what they have
       # Phase 2: Selective history retention for recent mindmaps
       #   - Maps between phase2-lower-boundary-years and phase2-upper-boundary-years keep only the most recent entries
       #   - This preserves recent activity while removing older history to save space

@@ -21,6 +21,7 @@ package com.wisemapping.dao;
 import com.wisemapping.model.*;
 import com.wisemapping.security.DefaultPasswordEncoderFactories;
 import com.wisemapping.security.LegacyPasswordEncoder;
+import com.wisemapping.service.AccountClosedEvent;
 import com.wisemapping.service.InactiveMindmapMigrationService;
 import com.wisemapping.service.MetricsService;
 import jakarta.persistence.EntityManager;
@@ -36,6 +37,7 @@ import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Repository;
@@ -64,6 +66,8 @@ public class UserManagerImpl
     private InactiveMindmapMigrationService inactiveMindmapMigrationService;
     @Autowired
     private MetricsService metricsService;
+    @Autowired
+    private ApplicationEventPublisher eventPublisher;
 
     public UserManagerImpl() {
     }
@@ -209,9 +213,23 @@ public class UserManagerImpl
         if (archivedRemoved > 0) {
             logger.info("Removed {} archived mindmaps of user id {}", archivedRemoved, user.getId());
         }
+        // The maps of others that this person changed last, and the versions they saved, stay: both need an account
+        // that exists, so they are left to the creator of the map.
+        entityManager.createQuery("SELECT m FROM com.wisemapping.model.Mindmap m "
+                        + "WHERE m.lastEditor.id = :userId AND m.creator.id <> :userId", Mindmap.class)
+                .setParameter("userId", user.getId())
+                .getResultList()
+                .forEach(mindmap -> mindmap.setLastEditor(mindmap.getCreator()));
         entityManager.flush();
+        entityManager.createQuery("UPDATE com.wisemapping.model.MindMapHistory h SET h.editor = "
+                        + "(SELECT m.creator FROM com.wisemapping.model.Mindmap m WHERE m.id = h.mindmapId) "
+                        + "WHERE h.editor.id = :userId AND h.mindmapId IN "
+                        + "(SELECT m.id FROM com.wisemapping.model.Mindmap m WHERE m.creator.id <> :userId)")
+                .setParameter("userId", user.getId())
+                .executeUpdate();
 
         entityManager.remove(user);
+        eventPublisher.publishEvent(new AccountClosedEvent(user.getId()));
     }
 
     @Transactional
@@ -260,6 +278,9 @@ public class UserManagerImpl
         
         if (suspendedChanged || activationChanged) {
             evictAccountCache(accountId);
+        }
+        if (mergedUser.isSuspended()) {
+            eventPublisher.publishEvent(new AccountClosedEvent(accountId));
         }
     }
 
@@ -572,6 +593,7 @@ public class UserManagerImpl
         
         // Evict from cache to ensure suspension status is immediately reflected
         evictAccountCache(user.getId());
+        eventPublisher.publishEvent(new AccountClosedEvent(user.getId()));
     }
 
     @Override

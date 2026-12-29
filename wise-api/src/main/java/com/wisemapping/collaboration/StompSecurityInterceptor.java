@@ -18,6 +18,7 @@
 
 package com.wisemapping.collaboration;
 
+import com.wisemapping.model.MapHash;
 import com.wisemapping.security.JwtAuthenticator;
 import com.wisemapping.security.UserDetails;
 import com.wisemapping.service.MindmapService;
@@ -41,6 +42,8 @@ import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Component;
 
 import java.security.Principal;
+import java.time.Instant;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -50,7 +53,7 @@ import static com.wisemapping.security.JwtTokenUtil.BEARER_TOKEN_PREFIX;
  * Checks every STOMP frame a browser sends. What is not listed here is refused, and the connection
  * closed.
  *
- * <p>The destinations are matched whole, with a numeric map id: the simple broker accepts wildcards in a
+ * <p>The destinations are matched whole, with the hash of the map: the simple broker accepts wildcards in a
  * subscription ({@code /topic/maps/*} would listen to every room), and delivers what is sent straight to
  * {@code /topic} (a browser could forge the server's messages).
  */
@@ -59,8 +62,14 @@ public class StompSecurityInterceptor implements ChannelInterceptor {
     private static final Logger logger = LoggerFactory.getLogger(StompSecurityInterceptor.class);
 
     private static final Pattern SUBSCRIPTION = Pattern
-            .compile("/topic/maps/(\\d{1,9})(?:/cursors)?|/app/maps/(\\d{1,9})/room");
-    private static final Pattern MESSAGE = Pattern.compile("/app/maps/\\d{1,9}/(?:cursor|claim|leave)");
+            .compile("/topic/maps/(" + MapHash.REGEX + ")(?:/(?:cursors|actions|activity))?|/app/maps/("
+                    + MapHash.REGEX + ")/room");
+    private static final Pattern MESSAGE = Pattern
+            .compile("/app/maps/" + MapHash.REGEX + "/(?:cursor|action|activity|lock|claim|leave)");
+
+    /** A browser subscribes to five destinations when it opens a map. */
+    private static final int MAX_QUERIES_PER_SECOND = 30;
+    private static final String RATE = StompSecurityInterceptor.class.getName() + ".rate";
 
     // Lazy: the channels these frames go through are built before the persistence beans.
     @Autowired
@@ -71,6 +80,9 @@ public class StompSecurityInterceptor implements ChannelInterceptor {
     @Lazy
     @Qualifier("mindmapService")
     private MindmapService mindmapService;
+
+    @Autowired
+    private MapHashes mapHashes;
 
     @Autowired
     private StompConnections connections;
@@ -93,24 +105,45 @@ public class StompSecurityInterceptor implements ChannelInterceptor {
             logger.debug("STOMP {} refused: {}", command, e.getMessage());
             connections.close(headers.getSessionId(), e.getMessage());
             return null;
+        } catch (RuntimeException e) {
+            // Not a refusal, such as when the database does not answer: the browser is to try again.
+            logger.error("STOMP {} could not be checked", command, e);
+            connections.drop(headers.getSessionId());
+            return null;
         }
     }
 
     private void check(@NotNull StompCommand command, @NotNull StompHeaderAccessor headers) {
         switch (command) {
             case CONNECT, STOMP -> headers.setUser(authenticate(headers));
-            case SUBSCRIBE -> checkSubscription(headers.getUser(), headers.getDestination());
+            case SUBSCRIBE -> {
+                checkRate(headers);
+                checkSubscription(headers.getUser(), headers.getDestination());
+            }
             // Not answered with the room's state: the handlers ignore whoever has not joined it.
             case SEND -> {
                 userOf(headers.getUser());
                 if (headers.getDestination() == null || !MESSAGE.matcher(headers.getDestination()).matches()) {
                     throw new AccessDeniedException("Destination not allowed");
                 }
+                if (headers.getDestination().endsWith("/claim")) {
+                    checkRate(headers);
+                }
             }
             case UNSUBSCRIBE, DISCONNECT -> {
                 // Always allowed.
             }
             default -> throw new AccessDeniedException("Frame not allowed: " + command);
+        }
+    }
+
+    /** Of the frames that read the database. The rest have their own limits, see {@link MapRooms}. */
+    private static void checkRate(@NotNull StompHeaderAccessor headers) {
+        final Map<String, Object> session = headers.getSessionAttributes();
+        // The frames of a connection arrive one after another.
+        if (session != null && !((Rate) session.computeIfAbsent(RATE, key -> new Rate(MAX_QUERIES_PER_SECOND)))
+                .admits(Instant.now())) {
+            throw new AccessDeniedException("Too many requests");
         }
     }
 
@@ -131,8 +164,10 @@ public class StompSecurityInterceptor implements ChannelInterceptor {
         if (!matcher.matches()) {
             throw new AccessDeniedException("Destination not allowed");
         }
-        final int mapId = Integer.parseInt(matcher.group(1) != null ? matcher.group(1) : matcher.group(2));
-        if (mindmapService.findMembership(user.getUserId(), mapId).isEmpty()) {
+        final boolean isMember = mapHashes.findId(matcher.group(1) != null ? matcher.group(1) : matcher.group(2))
+                .flatMap(mapId -> mindmapService.findMembership(user.getUserId(), mapId))
+                .isPresent();
+        if (!isMember) {
             throw new AccessDeniedException("The map is not shared with the user");
         }
     }

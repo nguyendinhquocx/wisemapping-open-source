@@ -18,6 +18,7 @@
 
 package com.wisemapping.collaboration;
 
+import com.wisemapping.collaboration.RoomMessages.Activity;
 import com.wisemapping.collaboration.RoomMessages.Cursor;
 import com.wisemapping.collaboration.RoomMessages.CursorPosition;
 import com.wisemapping.collaboration.RoomMessages.Person;
@@ -184,7 +185,7 @@ class MapRoomsTest {
     @Test
     void whoseConnectionEndedBeforeEnteringDoesNotStay() {
         assertEquals(Set.of(), rooms.end("ana"));
-        assertTrue(rooms.join(MAP, "ana", ANA, "Ana", true).isEmpty());
+        assertTrue(rooms.join(MAP, "ana", ANA, "Ana", true, false).isEmpty());
         assertEquals(0, rooms.size());
 
         assertEquals("Ana", editor(join("ana-again", ANA, true)));
@@ -223,6 +224,40 @@ class MapRoomsTest {
     }
 
     @Test
+    void onlyTheEditorShowsActionsAndActivity() {
+        join("ana", ANA, true);
+        join("bruno", BRUNO, true);
+        join("carla", CARLA, false);
+        final Activity typing = new Activity(List.of(1), 1, "Text");
+        for (final String other : List.of("bruno", "carla", "stranger")) {
+            assertTrue(admitAction(other).isEmpty(), other);
+            assertTrue(rooms.showActivity(MAP, other, typing).isEmpty(), other);
+        }
+        assertTrue(admitAction("ana").isPresent());
+        assertEquals("Text", rooms.showActivity(MAP, "ana", typing).orElseThrow().text());
+
+        rooms.updatePermission(MAP, ANA, false);
+        assertTrue(admitAction("ana").isEmpty());
+        assertTrue(rooms.showActivity(MAP, "ana", typing).isEmpty());
+    }
+
+    @Test
+    void actionsAndActivityDoNotFloodTheRoom() {
+        join("ana", ANA, true);
+        final Activity typing = new Activity(null, 1, "Text");
+        for (int i = 0; i < 300; i++) {
+            admitAction("ana");
+            rooms.showActivity(MAP, "ana", typing);
+        }
+        assertTrue(admitAction("ana").isEmpty());
+        assertTrue(rooms.showActivity(MAP, "ana", typing).isEmpty());
+        assertTrue(rooms.showActivity(MAP, "ana", new Activity(null, null, null)).isPresent(),
+                "The end of the typing always works");
+        clock.advance(Duration.ofSeconds(1));
+        assertTrue(admitAction("ana").isPresent());
+    }
+
+    @Test
     void cursorsAreShownWithoutFloodingTheRoom() {
         assertTrue(rooms.moveCursor(MAP, "stranger", new CursorPosition(1.0, 1.0)).isEmpty());
         join("ana", ANA, true);
@@ -241,6 +276,64 @@ class MapRoomsTest {
     }
 
     @Test
+    void severalTabsShareTheMapAndEverybodyWhoCanEditDoes() {
+        joinSharing("ana", ANA, true);
+        assertFalse(rooms.wantsSharing(MAP), "Alone, the browser edits and saves the map");
+        final int slot = joinSharing("ana-2", ANA, true).idSlot();
+        assertTrue(rooms.wantsSharing(MAP), "Two tabs of a person are two editors");
+        assertNotEquals(slot, joinSharing("bruno", BRUNO, true).idSlot());
+        joinSharing("carla", CARLA, false);
+        assertEquals(List.of(MAP), rooms.mapsToShare());
+
+        rooms.setShared(MAP, true);
+        assertEquals(List.of(), rooms.mapsToShare());
+        final Presence presence = presence();
+        assertTrue(presence.shared());
+        assertEquals(List.of(2, 1, 1), presence.people().stream().map(Person::tabs).toList());
+        for (final String tab : List.of("ana", "ana-2", "bruno")) {
+            assertTrue(admitAction(tab).isPresent(), tab);
+        }
+        assertTrue(admitAction("carla").isEmpty(), "A viewer never edits");
+        assertTrue(rooms.findEditor(MAP, "carla").isEmpty());
+
+        assertFalse(rooms.takeSeatToSave(MAP, ANA, "Ana"), "Only the API saves it");
+        assertFalse(rooms.claim(MAP, "bruno", true));
+        assertEquals(Set.of("bruno"), rooms.updatePermission(MAP, BRUNO, false));
+        assertTrue(admitAction("bruno").isEmpty());
+
+        rooms.leave(MAP, "ana-2", true);
+        rooms.leave(MAP, "bruno", true);
+        rooms.leave(MAP, "carla", true);
+        assertFalse(rooms.wantsSharing(MAP));
+        rooms.setShared(MAP, false);
+        assertEquals("Account " + ANA, editor(presence()));
+    }
+
+    @Test
+    void viewersAloneDoNotShareTheMap() {
+        joinSharing("bruno", BRUNO, false);
+        joinSharing("carla", CARLA, false);
+        assertFalse(rooms.wantsSharing(MAP));
+    }
+
+    @Test
+    void whoEditsOnAnOldPageDoesItAlone() {
+        join("ana", ANA, true);
+        joinSharing("bruno", BRUNO, true);
+        joinSharing("carla", CARLA, true);
+        assertFalse(rooms.wantsSharing(MAP));
+        rooms.leave(MAP, "ana", true);
+        assertTrue(rooms.wantsSharing(MAP));
+
+        rooms.setShared(MAP, true);
+        final Presence presence = join("ana", ANA, true);
+        assertEquals(SeatState.HELD, presence.seat());
+        assertNull(editor(presence), "The old page views the map");
+        assertTrue(admitAction("ana").isEmpty());
+        assertTrue(rooms.wantsSharing(MAP));
+    }
+
+    @Test
     void versionsGrowAndEmptyRoomsAreForgotten() {
         final long first = join("ana", ANA, true).version();
         assertTrue(join("bruno", BRUNO, true).version() > first);
@@ -253,13 +346,44 @@ class MapRoomsTest {
         assertEquals(0, rooms.size());
     }
 
+    @Test
+    void askingForTopicsAndTheTextShownHaveALimit() {
+        join("ana", ANA, true);
+        int admitted = 0;
+        for (int i = 0; i < 200; i++) {
+            admitted += rooms.admitsLock(MAP, "ana") ? 1 : 0;
+        }
+        assertEquals(50, admitted);
+        assertFalse(rooms.admitsLock(MAP, "stranger"));
+
+        final Activity pasted = new Activity(null, 1, "x".repeat(MapRooms.MAX_SHOWN_TEXT * 3));
+        assertEquals(MapRooms.MAX_SHOWN_TEXT, rooms.showActivity(MAP, "ana", pasted).orElseThrow().text().length());
+    }
+
+    @Test
+    void theRoomsOfAnAccountAreThoseItIsInOrHasTheSeatOf() {
+        join("ana", ANA, true);
+        assertTrue(rooms.takeSeatToSave(2, ANA, "Ana"));
+        assertEquals(Set.of(MAP, 2), Set.copyOf(rooms.mapsOf(ANA)));
+        assertEquals(List.of(), rooms.mapsOf(BRUNO));
+    }
+
+    /** As the service does with each change. */
+    private Optional<MapRooms.Editor> admitAction(String tab) {
+        return rooms.findEditor(MAP, tab).filter(editor -> rooms.admitsAction(MAP, tab));
+    }
+
     private Presence join(String tab, int account, boolean canEdit) {
         final String name = switch (account) {
             case ANA -> "Ana";
             case BRUNO -> "Bruno";
             default -> "Carla";
         };
-        return rooms.join(MAP, tab, account, name, canEdit).orElseThrow().presence();
+        return rooms.join(MAP, tab, account, name, canEdit, false).orElseThrow().presence();
+    }
+
+    private MapRooms.Entrance joinSharing(String tab, int account, boolean canEdit) {
+        return rooms.join(MAP, tab, account, "Account " + account, canEdit, true).orElseThrow();
     }
 
     /** Who is in the room now, as told to the room. */

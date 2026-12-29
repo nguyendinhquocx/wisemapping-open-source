@@ -18,9 +18,7 @@
 
 package com.wisemapping.scheduler;
 
-import com.wisemapping.service.HistoryPurgeService;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import com.wisemapping.model.BatchJobRun.Trigger;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -32,18 +30,15 @@ import org.springframework.stereotype.Component;
 
 /**
  * Scheduler for cleaning up old mindmap history entries.
- * Runs daily to remove history entries older than 90 days and
- * limits the number of history entries per mindmap to 10.
+ * What it removes is in {@link com.wisemapping.service.HistoryPurgeService}.
  * Uses pagination to prevent memory issues with large datasets.
  */
 @Component
 @ConditionalOnProperty(name = "app.batch.history-cleanup.enabled", havingValue = "true", matchIfMissing = true)
 public class HistoryCleanupScheduler {
 
-    private static final Logger logger = LoggerFactory.getLogger(HistoryCleanupScheduler.class);
-
     @Autowired
-    private HistoryPurgeService historyPurgeService;
+    private BatchJobRunner jobRunner;
 
     @Value("${app.batch.history-cleanup.startup-enabled:false}")
     private boolean startupEnabled;
@@ -63,14 +58,7 @@ public class HistoryCleanupScheduler {
     @Scheduled(cron = "${app.batch.history-cleanup.cron-expression:0 0 21 * * SAT}", zone = "America/Argentina/Buenos_Aires")
     @Async
     public void cleanupHistory() {
-        logger.info("Starting scheduled history cleanup task (async)");
-        
-        try {
-            int deletedCount = historyPurgeService.purgeHistory();
-            logger.info("Scheduled history cleanup task completed successfully. Deleted {} history entries", deletedCount);
-        } catch (Exception e) {
-            logger.error("Scheduled history cleanup task failed", e);
-        }
+        jobRunner.run(BatchJob.HISTORY_CLEANUP, Trigger.SCHEDULE);
     }
 
     /**
@@ -85,13 +73,6 @@ public class HistoryCleanupScheduler {
             return;
         }
         
-        logger.info("Starting history cleanup task on application startup (async)");
-        
-        try {
-            int deletedCount = historyPurgeService.purgeHistory();
-            logger.info("Startup history cleanup task completed successfully. Deleted {} history entries", deletedCount);
-        } catch (Exception e) {
-            logger.error("Startup history cleanup task failed", e);
-        }
+        jobRunner.run(BatchJob.HISTORY_CLEANUP, Trigger.STARTUP);
     }
 }

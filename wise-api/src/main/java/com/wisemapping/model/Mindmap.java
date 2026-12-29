@@ -23,6 +23,7 @@ import com.wisemapping.exceptions.InvalidMindmapException;
 import com.wisemapping.exceptions.WiseMappingException;
 import com.wisemapping.util.ZipUtils;
 import org.hibernate.annotations.BatchSize;
+import org.hibernate.annotations.DynamicUpdate;
 import org.hibernate.annotations.Fetch;
 import org.hibernate.annotations.FetchMode;
 import org.hibernate.annotations.Formula;
@@ -42,6 +43,8 @@ import java.util.*;
 
 @Entity
 @Table(name = "mindmap")
+// Only what changed: a save of the content must not put back whether the map was public when it was read.
+@DynamicUpdate
 @NamedQueries({
     @NamedQuery(
         name = "Mindmap.findPublicMindmaps",
@@ -65,6 +68,14 @@ public class Mindmap implements Serializable {
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private int id;
+
+    /** What the map is known by outside the API, which never shows its id: see {@link MapHash}. */
+    @Column(name = "map_hash", unique = true, updatable = false, length = 32)
+    private String hash;
+
+    /** Whether it is from when maps were known by their id: the links with it still open the map. */
+    @Column(name = "legacy_id", nullable = false, updatable = false)
+    private boolean legacyId;
 
     @Column(name = "creation_date")
     private Calendar creationTime;
@@ -117,7 +128,39 @@ public class Mindmap implements Serializable {
     @Formula("(select count(distinct c.id) from collaboration c where c.mindmap_id = id)")
     private int collaboratorCount;
 
+    @Transient
+    private Calendar storedTime;
+
+    @Transient
+    private Account storedEditor;
+
     public Mindmap() {
+    }
+
+    @PrePersist
+    void created() {
+        if (hash == null) {
+            hash = MapHash.create();
+        }
+    }
+
+    @PostLoad
+    void loaded() {
+        storedTime = lastModificationTime;
+        storedEditor = lastEditor;
+    }
+
+    /** What a save of the map replaces in the database. */
+    public record StoredContent(@NotNull byte[] zippedXml, @NotNull Calendar savedAt, @Nullable Account editor) {
+    }
+
+    /** The content that the map was loaded with, when it is another one now. */
+    @JsonIgnore
+    @NotNull
+    public Optional<StoredContent> getReplacedContent() {
+        final byte[] xml = mindmapXml == null ? null : mindmapXml.getStoredXml();
+        return xml == null || storedTime == null || Arrays.equals(xml, getZippedXml()) ? Optional.empty()
+                : Optional.of(new StoredContent(xml, storedTime, storedEditor));
     }
 
     public void setUnzipXml(@NotNull byte[] value) {
@@ -336,6 +379,23 @@ public class Mindmap implements Serializable {
 
     public void setId(int id) {
         this.id = id;
+    }
+
+    /** Null until the map is saved for the first time. */
+    public String getHash() {
+        return hash;
+    }
+
+    public void setHash(@Nullable String hash) {
+        this.hash = hash;
+    }
+
+    public boolean isLegacyId() {
+        return legacyId;
+    }
+
+    public void setLegacyId(boolean legacyId) {
+        this.legacyId = legacyId;
     }
 
     public String getTitle() {

@@ -32,6 +32,13 @@ public interface MindmapService {
     @Nullable
     Mindmap findMindmapById(int id);
 
+    /**
+     * The map as the database has it now, also when the request loaded it before. For whoever changes its content:
+     * somebody else may have saved it since then. What was set on the map loaded before is lost.
+     */
+    @Nullable
+    Mindmap reloadMindmapById(int id);
+
     @NotNull
     List<Mindmap> findMindmapsByUser(@NotNull Account user);
 
@@ -66,11 +73,25 @@ public interface MindmapService {
 
     /**
      * What the account may do on a map shared with it, read from the database. Empty when the map does
-     * not exist or is not shared with the account: unlike {@link #hasPermissions}, a public map does not
+     * not exist or is not shared with the account, and when the account is suspended or not active: unlike {@link #hasPermissions}, a public map does not
      * make everybody a member, nor does being the administrator.
      */
     @NotNull
     Optional<MapMembership> findMembership(int accountId, int mapId);
+
+    /**
+     * The id of the map with that hash, which is what the rest of the API works with. It says nothing
+     * about the map: whoever asks for it must check the permissions on the id.
+     */
+    @NotNull
+    Optional<Integer> findMapId(@NotNull String hash);
+
+    /** The map an old link names by its id. Access is denied when the map was created after links stopped doing it. */
+    Mindmap findLegacyMindmap(int mapId);
+
+    /** What a map is known by outside the API. */
+    @NotNull
+    Optional<String> findMapHash(int mapId);
 
     /** What is saved now: read from the database, not from a map loaded before. Empty without a map. */
     @NotNull

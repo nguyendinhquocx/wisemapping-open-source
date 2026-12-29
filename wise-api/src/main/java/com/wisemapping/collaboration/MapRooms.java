@@ -18,11 +18,13 @@
 
 package com.wisemapping.collaboration;
 
+import com.wisemapping.collaboration.RoomMessages.Activity;
 import com.wisemapping.collaboration.RoomMessages.Cursor;
 import com.wisemapping.collaboration.RoomMessages.CursorPosition;
 import com.wisemapping.collaboration.RoomMessages.Person;
 import com.wisemapping.collaboration.RoomMessages.Presence;
 import com.wisemapping.collaboration.RoomMessages.SeatState;
+import com.wisemapping.collaboration.RoomMessages.ShownActivity;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -35,9 +37,11 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Who is on each map, and which account has its editor seat. Kept in memory: it is right for one API
@@ -45,6 +49,9 @@ import java.util.UUID;
  *
  * <p>The seat only restricts who edits among those who may. It never grants anything: callers read the
  * permission of the account from the database, and pass it in.
+ *
+ * <p>While several tabs have a map open it is shared (see {@link LiveMap}): everybody who can edit it does, and
+ * there is no seat.
  *
  * <p>Every method is atomic. None of them waits for anything, so one lock for all the rooms is enough.
  */
@@ -57,6 +64,17 @@ class MapRooms {
     static final Duration IDLE_TIME = Duration.ofMinutes(30);
     /** A browser sends about ten positions per second; the rest are dropped. */
     private static final int MAX_CURSORS_PER_SECOND = 30;
+    /** A browser waits for the answer to the ones it sent: this is only for one that does not behave. */
+    private static final int MAX_ACTIONS_PER_SECOND = 300;
+    /** A browser sends about five a second. */
+    private static final int MAX_ACTIVITIES_PER_SECOND = 15;
+    /** Somebody asks for a topic when they start to write or to drag, and while they drag it over others. */
+    private static final int MAX_LOCKS_PER_SECOND = 50;
+    private static final int MAX_SELECTED_TOPICS = 200;
+    /** Of the text being typed, that is shown to the rest. */
+    static final int MAX_SHOWN_TEXT = 12_000;
+    /** More tabs than a map has open at once: each one gives the ids of its new topics from its own share. */
+    static final int ID_SLOTS = 1024;
 
     /** How long the end of a connection is remembered: longer than any of its messages may wait. */
     private static final Duration ENDED_TIME = Duration.ofMinutes(5);
@@ -70,24 +88,29 @@ class MapRooms {
         this.clock = clock;
     }
 
-    record Entrance(@NotNull String personId, @NotNull String cursorId, @NotNull Presence presence) {
+    record Entrance(@NotNull String personId, @NotNull String cursorId, @NotNull Presence presence, int idSlot) {
+    }
+
+    /** A tab that may change the map now. */
+    record Editor(int accountId, @NotNull String personId, @NotNull String cursorId) {
     }
 
     /**
      * Enters the room, and takes the seat when it is free and the account can edit the map.
      *
+     * @param shares whether the tab can edit the map along with others
      * @return empty when the connection has ended: its messages wait in a queue, so this one may be read
      * after the end, and nobody would ever take that person out of the room
      */
     @NotNull
     synchronized Optional<Entrance> join(int mapId, @NotNull String sessionId, int accountId, @NotNull String name,
-                                         boolean canEdit) {
+                                         boolean canEdit, boolean shares) {
         if (ended.containsKey(sessionId)) {
             return Optional.empty();
         }
         final Room room = rooms.computeIfAbsent(mapId, id -> new Room());
         final Member member = room.members.computeIfAbsent(accountId, id -> new Member(name, room.freeColor()));
-        final Tab tab = member.tabs.computeIfAbsent(sessionId, id -> new Tab());
+        final Tab tab = member.tabs.computeIfAbsent(sessionId, id -> new Tab(shares, room.nextIdSlot()));
         member.canEdit = canEdit;
         room.changed();
 
@@ -96,7 +119,7 @@ class MapRooms {
         } else {
             releaseSeat(room, accountId);
         }
-        return Optional.of(new Entrance(member.id, tab.cursorId, room.presence()));
+        return Optional.of(new Entrance(member.id, tab.cursorId, room.presence(), tab.idSlot));
     }
 
     /**
@@ -115,6 +138,8 @@ class MapRooms {
         final Member member = room.members.get(accountId);
         final Tab tab = member.tabs.remove(sessionId);
         final boolean gone = member.tabs.isEmpty();
+        // The rest are told how many tabs each one has.
+        room.changed();
         if (gone) {
             room.members.remove(accountId);
             if (room.isSeatOf(accountId)) {
@@ -125,7 +150,6 @@ class MapRooms {
                     room.seat.leaving = true;
                 }
             }
-            room.changed();
         }
         removeIfEmpty(mapId, room);
         return gone ? Optional.empty() : Optional.of(new Cursor(tab.cursorId, member.id, null, null));
@@ -158,6 +182,18 @@ class MapRooms {
         return result;
     }
 
+    /** Every room with somebody. */
+    @NotNull
+    synchronized Set<Integer> mapIds() {
+        return new HashSet<>(rooms.keySet());
+    }
+
+    /** The rooms that an account is in, or has the seat of. */
+    @NotNull
+    synchronized List<Integer> mapsOf(int accountId) {
+        return rooms.keySet().stream().filter(mapId -> accountsIn(mapId).contains(accountId)).toList();
+    }
+
     /** Asks for the seat, with what the account may do on the map now. */
     synchronized boolean claim(int mapId, @NotNull String sessionId, boolean canEdit) {
         final Room room = rooms.get(mapId);
@@ -179,11 +215,16 @@ class MapRooms {
         return takeSeat(room, accountId, name);
     }
 
-    /** An account in the room can now edit the map, or can not any more. */
-    synchronized void updatePermission(int mapId, int accountId, boolean canEdit) {
+    /**
+     * An account in the room can now edit the map, or can not any more.
+     *
+     * @return its connections, when it can not
+     */
+    @NotNull
+    synchronized Set<String> updatePermission(int mapId, int accountId, boolean canEdit) {
         final Room room = rooms.get(mapId);
         if (room == null) {
-            return;
+            return Set.of();
         }
         final Member member = room.members.get(accountId);
         if (member != null && member.canEdit != canEdit) {
@@ -193,6 +234,12 @@ class MapRooms {
         if (!canEdit) {
             releaseSeat(room, accountId);
         }
+        return canEdit || member == null ? Set.of() : new HashSet<>(member.tabs.keySet());
+    }
+
+    @NotNull
+    synchronized Optional<Presence> presenceOf(int mapId) {
+        return Optional.ofNullable(rooms.get(mapId)).map(Room::presence);
     }
 
     /**
@@ -235,11 +282,124 @@ class MapRooms {
         final Member member = room.members.get(accountId);
         final Tab tab = member.tabs.get(sessionId);
         // A hidden cursor always goes through, or it would stay on the map.
-        if (!tab.admits(now) && !hidden) {
+        if (!tab.cursors.admits(now) && !hidden) {
             return Optional.empty();
         }
         return Optional.of(new Cursor(tab.cursorId, member.id, hidden ? null : position.x(),
                 hidden ? null : position.y()));
+    }
+
+    /** The tab, when it may change the map now. */
+    @NotNull
+    synchronized Optional<Editor> findEditor(int mapId, @NotNull String sessionId) {
+        final Member member = editorOf(mapId, sessionId);
+        return member == null ? Optional.empty() : Optional.of(new Editor(rooms.get(mapId).accountOf(sessionId),
+                member.id, member.tabs.get(sessionId).cursorId));
+    }
+
+    /** Whether one more change of an editor is let through. */
+    synchronized boolean admitsAction(int mapId, @NotNull String sessionId) {
+        final Tab tab = tabOf(mapId, sessionId);
+        return tab != null && tab.actions.admits(clock.instant());
+    }
+
+    /** Whether one more request to work on something is. */
+    synchronized boolean admitsLock(int mapId, @NotNull String sessionId) {
+        final Tab tab = tabOf(mapId, sessionId);
+        return tab != null && tab.locks.admits(clock.instant());
+    }
+
+    @Nullable
+    private Tab tabOf(int mapId, @NotNull String sessionId) {
+        final Room room = rooms.get(mapId);
+        final Integer accountId = room != null ? room.accountOf(sessionId) : null;
+        return accountId == null ? null : room.members.get(accountId).tabs.get(sessionId);
+    }
+
+    /**
+     * Whether the map is to be shared: several tabs that know how to have it open, and somebody can edit it. Not
+     * while somebody edits it on a page from before that, which would not get the changes of the rest.
+     */
+    synchronized boolean wantsSharing(int mapId) {
+        final Room room = rooms.get(mapId);
+        if (room == null) {
+            return false;
+        }
+        final long tabs = room.members.values().stream().mapToLong(Member::sharingTabs).sum();
+        final boolean isEditable = room.members.values().stream()
+                .anyMatch(member -> member.canEdit && member.sharingTabs() > 0);
+        final Member holder = room.seat == null ? null : room.members.get(room.seat.accountId);
+        final boolean isHeldByOldPage = holder != null && holder.sharingTabs() < holder.tabs.size();
+        return tabs > 1 && isEditable && !isHeldByOldPage;
+    }
+
+    /** The maps that are not shared and should be. */
+    @NotNull
+    synchronized List<Integer> mapsToShare() {
+        return rooms.entrySet().stream()
+                .filter(entry -> !entry.getValue().shared && wantsSharing(entry.getKey()))
+                .map(Map.Entry::getKey)
+                .toList();
+    }
+
+    /**
+     * From now on everybody edits the map, or, when it is not shared, whoever takes the seat.
+     *
+     * @return whether it was not so already
+     */
+    synchronized boolean setShared(int mapId, boolean shared) {
+        final Room room = rooms.get(mapId);
+        if (room == null || room.shared == shared) {
+            return false;
+        }
+        room.shared = shared;
+        room.seat = null;
+        room.changed();
+        if (!shared) {
+            room.members.entrySet().stream()
+                    .filter(entry -> entry.getValue().canEdit)
+                    .findFirst()
+                    .ifPresent(entry -> takeSeat(room, entry.getKey(), entry.getValue().name));
+        }
+        return true;
+    }
+
+    /** The activity to show to the room, or empty when it is to be dropped. */
+    @NotNull
+    synchronized Optional<ShownActivity> showActivity(int mapId, @NotNull String sessionId, @NotNull Activity activity) {
+        final Member editor = editorOf(mapId, sessionId);
+        if (editor == null) {
+            return Optional.empty();
+        }
+        final Tab tab = editor.tabs.get(sessionId);
+        // The end of the typing always goes through, or the text would stay on the map.
+        if (!tab.activities.admits(clock.instant()) && activity.editing() != null) {
+            return Optional.empty();
+        }
+        final List<Integer> topics = activity.topics() == null ? List.of()
+                : activity.topics().stream().filter(Objects::nonNull).limit(MAX_SELECTED_TOPICS).toList();
+        final String text = activity.editing() == null || activity.text() == null ? null
+                : activity.text().substring(0, Math.min(activity.text().length(), MAX_SHOWN_TEXT));
+        return Optional.of(new ShownActivity(tab.cursorId, editor.id, topics, activity.editing(), text));
+    }
+
+    /** Who is connected with the session, when that tab may change the map now. */
+    @Nullable
+    private Member editorOf(int mapId, @NotNull String sessionId) {
+        final Room room = rooms.get(mapId);
+        final Integer accountId = room != null ? room.accountOf(sessionId) : null;
+        final Member member = accountId == null ? null : room.members.get(accountId);
+        if (member == null || !member.canEdit) {
+            return null;
+        }
+        if (room.shared) {
+            return member.tabs.get(sessionId).shares ? member : null;
+        }
+        if (!room.isSeatOf(accountId)) {
+            return null;
+        }
+        room.seat.lastActivity = clock.instant();
+        return member;
     }
 
     /** Frees the seats nobody came back to, and those of idle editors somebody else could use. */
@@ -278,6 +438,9 @@ class MapRooms {
     }
 
     private boolean takeSeat(@NotNull Room room, int accountId, @NotNull String name) {
+        if (room.shared) {
+            return false;
+        }
         final Seat current = room.seat;
         if (current != null && current.accountId != accountId && !isExpired(current) && !isIdle(current)) {
             return false;
@@ -309,7 +472,7 @@ class MapRooms {
     }
 
     private void removeIfEmpty(int mapId, @NotNull Room room) {
-        if (room.members.isEmpty() && room.seat == null) {
+        if (room.members.isEmpty() && room.seat == null && !room.shared) {
             rooms.remove(mapId);
         }
     }
@@ -321,8 +484,16 @@ class MapRooms {
         // left) continues with higher versions than the ones the browsers saw.
         private long version = System.currentTimeMillis();
         private boolean dirty;
+        private boolean shared;
+        /** Starts anywhere: a page may not know yet the topics of one that just left. */
+        private int lastIdSlot = ThreadLocalRandom.current().nextInt(ID_SLOTS);
         @Nullable
         private Seat seat;
+
+        int nextIdSlot() {
+            lastIdSlot = (lastIdSlot + 1) % ID_SLOTS;
+            return lastIdSlot;
+        }
 
         void changed() {
             version++;
@@ -358,9 +529,18 @@ class MapRooms {
         Presence presence() {
             final List<Person> people = new ArrayList<>();
             members.forEach((accountId, member) -> people.add(new Person(member.id, member.name, member.color,
-                    member.canEdit, isSeatOf(accountId))));
+                    member.canEdit, isSeatOf(accountId), member.tabs.size())));
+            if (shared) {
+                // The pages from before see that the map is taken, and follow what is saved.
+                final String editor = members.values().stream()
+                        .filter(member -> member.canEdit && member.sharingTabs() > 0)
+                        .map(member -> member.name)
+                        .findFirst()
+                        .orElse(null);
+                return new Presence(version, people, SeatState.HELD, editor, true);
+            }
             final SeatState state = seat == null ? SeatState.FREE : seat.leaving ? SeatState.LEAVING : SeatState.HELD;
-            return new Presence(version, people, state, seat != null ? seat.name : null);
+            return new Presence(version, people, state, seat != null ? seat.name : null, false);
         }
     }
 
@@ -375,20 +555,24 @@ class MapRooms {
             this.name = name;
             this.color = color;
         }
+
+        int sharingTabs() {
+            return (int) tabs.values().stream().filter(tab -> tab.shares).count();
+        }
     }
 
     private static final class Tab {
         private final String cursorId = UUID.randomUUID().toString();
-        private long second;
-        private int cursors;
+        private final Rate cursors = new Rate(MAX_CURSORS_PER_SECOND);
+        private final Rate actions = new Rate(MAX_ACTIONS_PER_SECOND);
+        private final Rate activities = new Rate(MAX_ACTIVITIES_PER_SECOND);
+        private final Rate locks = new Rate(MAX_LOCKS_PER_SECOND);
+        private final boolean shares;
+        private final int idSlot;
 
-        boolean admits(@NotNull Instant now) {
-            if (now.getEpochSecond() != second) {
-                second = now.getEpochSecond();
-                cursors = 0;
-            }
-            cursors++;
-            return cursors <= MAX_CURSORS_PER_SECOND;
+        Tab(boolean shares, int idSlot) {
+            this.shares = shares;
+            this.idSlot = idSlot;
         }
     }
 

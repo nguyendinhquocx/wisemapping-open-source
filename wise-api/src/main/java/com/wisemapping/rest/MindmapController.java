@@ -19,12 +19,14 @@
 package com.wisemapping.rest;
 
 import com.wisemapping.collaboration.MapRoomService;
+import com.wisemapping.collaboration.MapRoomService.SharedDocument;
 import com.wisemapping.exceptions.*;
 import com.wisemapping.model.*;
 import com.wisemapping.rest.model.*;
 import com.wisemapping.security.Utils;
 import com.wisemapping.service.*;
 import com.wisemapping.service.SpamDetectionService;
+import com.wisemapping.service.spam.MapContentStamp;
 import com.wisemapping.service.spam.SpamContentExtractor;
 import com.wisemapping.service.spam.SpamDetectionResult;
 import com.wisemapping.validator.MapInfoValidator;
@@ -43,6 +45,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.authorization.AuthorizationDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.validation.BeanPropertyBindingResult;
 import org.springframework.validation.BindingResult;
@@ -89,6 +92,9 @@ public class MindmapController {
     private SpamDetectionService spamDetectionService;
 
     @Autowired
+    private MapContentStamp contentStamp;
+
+    @Autowired
     private HtmlContentValidator htmlContentValidator;
 
     @Autowired
@@ -110,16 +116,27 @@ public class MindmapController {
     @PreAuthorize("isAuthenticated() and hasRole('ROLE_USER')")
     @RequestMapping(method = RequestMethod.GET, value = "/{id}", produces = { "application/json" })
     @ResponseBody
-    public RestMindmap retrieve(@PathVariable int id) throws WiseMappingException {
+    public RestMindmap retrieve(@PathVariable String id) throws WiseMappingException {
         final Account user = Utils.getUser(true);
         final Mindmap mindMap = findMindmapById(id);
         return new RestMindmap(mindMap, user);
     }
 
+    /**
+     * The map that the id in an old link is of, as {@code {"id": "<hash>"}}: maps were once known by the id
+     * they have in the database. The id of a map created since then answers as that of a map that does not exist.
+     */
+    @PreAuthorize("permitAll()")
+    @RequestMapping(method = RequestMethod.GET, value = "/legacy/{legacyId}", produces = { "application/json" })
+    @ResponseBody
+    public Map<String, String> retrieveLegacy(@PathVariable int legacyId) {
+        return Map.of("id", mindmapService.findLegacyMindmap(legacyId).getHash());
+    }
+
     @PreAuthorize("permitAll()")
     @RequestMapping(method = RequestMethod.GET, value = "/{id}/metadata", produces = { "application/json" })
     @ResponseBody
-    public RestMindmapMetadata retrieveMetadata(@PathVariable int id,
+    public RestMindmapMetadata retrieveMetadata(@PathVariable String id,
             @RequestParam(required = false, defaultValue = "false") boolean xml) throws WiseMappingException {
         final Account user = Utils.getUser(false);
         final Mindmap mindmap = findMindmapById(id);
@@ -156,8 +173,9 @@ public class MindmapController {
         }
 
         if (xml) {
-            String xmlStr = getMapXmlString(mindmap);
-            metadata.setXml(xmlStr);
+            final Optional<SharedDocument> shared = mapRoomService.findSharedDocument(mindmap.getId());
+            metadata.setXml(shared.isPresent() ? shared.get().xml() : getMapXmlString(mindmap));
+            metadata.setSequence(shared.map(SharedDocument::sequence).orElse(null));
             metadata.setVersion(MapVersion.of(mindmap.getUnzipXml()));
         }
 
@@ -221,8 +239,8 @@ public class MindmapController {
 
     @PreAuthorize("isAuthenticated() and hasRole('ROLE_USER')")
     @RequestMapping(method = RequestMethod.GET, value = "/{id}/history/", produces = { "application/json" })
-    public RestMindmapHistoryList fetchHistory(@PathVariable int id) {
-        final List<MindMapHistory> histories = mindmapService.findMindmapHistory(id);
+    public RestMindmapHistoryList fetchHistory(@PathVariable String id) {
+        final List<MindMapHistory> histories = mindmapService.findMindmapHistory(findMapId(id));
         final RestMindmapHistoryList result = new RestMindmapHistoryList();
         for (MindMapHistory history : histories) {
             result.addHistory(new RestMindmapHistory(history));
@@ -234,7 +252,7 @@ public class MindmapController {
             "application/json" }, produces = { "application/json" })
     @ResponseStatus(value = HttpStatus.NO_CONTENT)
     @PreAuthorize("isAuthenticated() and hasRole('ROLE_USER')")
-    public void updateDocument(@RequestBody RestMindmap restMindmap, @PathVariable int id,
+    public void updateDocument(@RequestBody RestMindmap restMindmap, @PathVariable String id,
             @RequestParam(required = false) boolean minor,
             @RequestHeader(name = MapVersion.HEADER, required = false) @Nullable String editedVersion,
             @RequestParam(required = false) @Nullable String base,
@@ -245,7 +263,6 @@ public class MindmapController {
         final String version = editedVersion != null ? editedVersion : base;
         final Account user = Utils.getUser(true);
         saveLimiter.check(user.getId());
-        final Mindmap mindmap = findMindmapById(id);
 
         // Validate arguments ...
         final String properties = restMindmap.getProperties();
@@ -255,58 +272,81 @@ public class MindmapController {
 
         // Both before taking the seat, which a refused save must not keep from the rest, and after it,
         // when nobody else can save any more.
-        checkIsLastVersion(id, version, user);
-        checkCanSaveContent(mindmap, user);
-        checkIsLastVersion(id, version, user);
-
-        // Update collaboration properties ...
-        final CollaborationProperties collaborationProperties = mindmap.findCollaborationProperties(user);
-        collaborationProperties.setMindmapProperties(properties);
-
-        // Validate content ...
+        final int mapId = findMapId(id);
         final String xml = restMindmap.getXml();
+        checkIsLastVersion(mapId, version, xml, user);
+        checkCanEdit(findMindmapById(id), user);
+        mapRoomService.changeContent(mapId, user, () -> {
+            checkIsLastVersion(mapId, version, xml, user);
+            final Mindmap mindmap = reloadToEdit(mapId, user);
+            htmlContentValidator.validateMapXml(mapId, xml);
+
+            // Update collaboration properties ...
+            final CollaborationProperties collaborationProperties = mindmap.findCollaborationProperties(user);
+            collaborationProperties.setMindmapProperties(properties);
+            saveContent(mindmap, xml, minor, user);
+            final String savedVersion = MapVersion.of(mindmap.getUnzipXml());
+            response.setHeader(MapVersion.HEADER, savedVersion);
+            return savedVersion;
+        });
+    }
+
+    /** The caller has validated the XML: what is set on the map may reach the database before the save. */
+    private void saveContent(@NotNull Mindmap mindmap, @NotNull String xml, boolean minor, @NotNull Account user)
+            throws WiseMappingException {
         mindmap.setXmlStr(xml);
-
-        // Validate HTML content in notes
-        htmlContentValidator.validateHtmlContent(mindmap);
-
-        // Update map ...
         saveMindmapDocument(minor, mindmap, user);
-        response.setHeader(MapVersion.HEADER, MapVersion.of(mindmap.getUnzipXml()));
-        mapRoomService.announceSaved(id);
+    }
+
+    /**
+     * The map to change its content, once nobody else can: while the request waited for that, somebody may have
+     * saved it, or taken the permission away.
+     */
+    @NotNull
+    private Mindmap reloadToEdit(int id, @NotNull Account user) throws WiseMappingException {
+        final Mindmap result = mindmapService.reloadMindmapById(id);
+        if (result == null) {
+            throw new MapCouldNotFoundException("Map could not be found.");
+        }
+        checkCanEdit(result, user);
+        return result;
     }
 
     @PreAuthorize("isAuthenticated() and hasRole('ROLE_USER')")
     @RequestMapping(value = "/{id}/history/{hid}", method = RequestMethod.POST)
     @ResponseStatus(value = HttpStatus.NO_CONTENT)
-    public void updateRevertMindmap(@PathVariable int id, @PathVariable String hid)
+    public void updateRevertMindmap(@PathVariable String id, @PathVariable String hid)
             throws WiseMappingException, IOException {
-        final Mindmap mindmap = findMindmapById(id);
         final Account user = Utils.getUser(true);
-        checkCanSaveContent(mindmap, user);
+        checkCanEdit(findMindmapById(id), user);
 
-        if (LATEST_HISTORY_REVISION.equals(hid)) {
-            // Revert to the latest stored version ...
-            List<MindMapHistory> mindmapHistory = mindmapService.findMindmapHistory(id);
-            if (mindmapHistory.size() > 0) {
-                final MindMapHistory mindMapHistory = mindmapHistory.get(0);
-                mindmap.setZippedXml(mindMapHistory.getZippedXml());
-                saveMindmapDocument(true, mindmap, user);
+        final int mapId = findMapId(id);
+        mapRoomService.replaceContent(mapId, user, () -> {
+            final Mindmap mindmap = reloadToEdit(mapId, user);
+            if (LATEST_HISTORY_REVISION.equals(hid)) {
+                // Revert to the latest stored version ...
+                List<MindMapHistory> mindmapHistory = mindmapService.findMindmapHistory(mindmap.getId());
+                if (mindmapHistory.size() > 0) {
+                    final MindMapHistory mindMapHistory = mindmapHistory.get(0);
+                    mindmap.setZippedXml(mindMapHistory.getZippedXml());
+                    // With an entry in the history of what it replaces, however recent the last one is.
+                    saveMindmapDocument(false, mindmap, user);
+                }
+            } else {
+                // It is a change of the caller's, as any other save.
+                mindmap.setLastModificationTime(Calendar.getInstance());
+                mindmap.setLastEditor(user);
+                mindmapService.revertChange(mindmap, Integer.parseInt(hid));
             }
-        } else {
-            // It is a change of the caller's, as any other save.
-            mindmap.setLastModificationTime(Calendar.getInstance());
-            mindmap.setLastEditor(user);
-            mindmapService.revertChange(mindmap, Integer.parseInt(hid));
-        }
-        mapRoomService.announceSaved(id);
+            return null;
+        });
     }
 
     @PreAuthorize("permitAll()")
     @RequestMapping(method = RequestMethod.GET, value = { "/{id}/document/xml",
             "/{id}/document/xml-pub" }, produces = { "application/xml; charset=UTF-8" })
     @ResponseBody
-    public byte[] retrieveDocument(@PathVariable int id, @NotNull HttpServletResponse response)
+    public byte[] retrieveDocument(@PathVariable String id, @NotNull HttpServletResponse response)
             throws WiseMappingException, IOException {
         final Account user = Utils.getUser(false);
         final Mindmap mindmap = findMindmapById(id);
@@ -323,7 +363,10 @@ public class MindmapController {
                     "SUSPENDED_USER_MAP_NOT_AVAILABLE");
         }
 
-        String xmlStr = getMapXmlString(mindmap);
+        // While several people edit it, the last changes are not in the database yet.
+        final Optional<SharedDocument> shared = mapRoomService.findSharedDocument(mindmap.getId());
+        shared.ifPresent(document -> response.setHeader(SharedDocument.HEADER, document.sequence()));
+        String xmlStr = shared.isPresent() ? shared.get().xml() : getMapXmlString(mindmap);
         response.setHeader(MapVersion.HEADER, MapVersion.of(mindmap.getUnzipXml()));
         setDownloadOnly(response);
         return xmlStr.getBytes(StandardCharsets.UTF_8);
@@ -356,27 +399,27 @@ public class MindmapController {
     @PreAuthorize("isAuthenticated() and hasRole('ROLE_USER')")
     @RequestMapping(method = RequestMethod.PUT, value = { "/{id}/document/xml" }, consumes = { "text/plain" })
     @ResponseBody
-    public void updateDocument(@PathVariable int id, @RequestBody String xmlDoc) throws WiseMappingException {
+    public void updateDocument(@PathVariable String id, @RequestBody String xmlDoc)
+            throws WiseMappingException, IOException {
         final Account user = Utils.getUser(true);
         saveLimiter.check(user.getId());
-        final Mindmap mindmap = findMindmapById(id);
-        checkCanSaveContent(mindmap, user);
-        mindmap.setXmlStr(xmlDoc);
-
-        // Validate HTML content in notes
-        htmlContentValidator.validateHtmlContent(mindmap);
-
-        saveMindmapDocument(false, mindmap, user);
-        mapRoomService.announceSaved(id);
+        final int mapId = findMapId(id);
+        checkCanEdit(findMindmapById(id), user);
+        mapRoomService.changeContent(mapId, user, () -> {
+            final Mindmap mindmap = reloadToEdit(mapId, user);
+            htmlContentValidator.validateMapXml(mapId, xmlDoc);
+            saveContent(mindmap, xmlDoc, false, user);
+            return null;
+        });
     }
 
     @PreAuthorize("isAuthenticated() and hasRole('ROLE_USER')")
     @RequestMapping(method = RequestMethod.GET, value = { "/{id}/{hid}/document/xml" }, produces = {
             "application/xml; charset=UTF-8" })
     @ResponseBody
-    public byte[] retrieveDocument(@PathVariable int id, @PathVariable int hid, @NotNull HttpServletResponse response)
+    public byte[] retrieveDocument(@PathVariable String id, @PathVariable int hid, @NotNull HttpServletResponse response)
             throws WiseMappingException, IOException {
-        final MindMapHistory mindmapHistory = mindmapService.findMindmapHistory(id, hid);
+        final MindMapHistory mindmapHistory = mindmapService.findMindmapHistory(findMapId(id), hid);
         setDownloadOnly(response);
         return mindmapHistory.getUnzipXml();
     }
@@ -388,7 +431,7 @@ public class MindmapController {
     @RequestMapping(method = RequestMethod.PUT, value = "/{id}", consumes = { "application/json" }, produces = {
             "application/json" })
     @ResponseStatus(value = HttpStatus.NO_CONTENT)
-    public void updateProperties(@RequestBody RestMindmap restMindmap, @PathVariable int id,
+    public void updateProperties(@RequestBody RestMindmap restMindmap, @PathVariable String id,
             @RequestParam(required = false) boolean minor) throws IOException, WiseMappingException {
 
         final Mindmap mindmap = findMindmapById(id);
@@ -400,14 +443,23 @@ public class MindmapController {
         }
 
         final String xml = restMindmap.getXml();
-        final boolean contentChanged = xml != null && !xml.isEmpty();
-        if (contentChanged) {
-            mapRoomService.takeSeatToSave(id, user);
-            mindmap.setXmlStr(xml);
-            // Same checks as the document endpoints: this one also accepts the map XML.
-            htmlContentValidator.validateHtmlContent(mindmap);
+        if (xml == null || xml.isEmpty()) {
+            updateProperties(restMindmap, mindmap, user);
+            saveMindmapDocument(minor, mindmap, user);
+            return;
         }
+        mapRoomService.changeContent(mindmap.getId(), user, () -> {
+            final Mindmap current = reloadToEdit(mindmap.getId(), user);
+            // Same checks as the document endpoints: this one also accepts the map XML.
+            htmlContentValidator.validateMapXml(mindmap.getId(), xml);
+            updateProperties(restMindmap, current, user);
+            saveContent(current, xml, minor, user);
+            return null;
+        });
+    }
 
+    private void updateProperties(@NotNull RestMindmap restMindmap, @NotNull Mindmap mindmap, @NotNull Account user)
+            throws WiseMappingException, IOException {
         // Update title ...
         final String title = restMindmap.getTitle();
         if (title != null && !title.equals(mindmap.getTitle())) {
@@ -434,32 +486,35 @@ public class MindmapController {
             final CollaborationProperties collaborationProperties = mindmap.findCollaborationProperties(user);
             collaborationProperties.setMindmapProperties(properties);
         }
-
-        // Update map ...
-        saveMindmapDocument(minor, mindmap, user);
-        if (contentChanged) {
-            mapRoomService.announceSaved(id);
-        }
     }
 
     @NotNull
-    private Mindmap findMindmapById(int id) throws MapCouldNotFoundException, AccessDeniedSecurityException {
-        // Use manager directly to bypass service security annotations
-        final Mindmap result = mindmapService.findMindmapById(id);
+    private Mindmap findMindmapById(@NotNull String id) throws MapCouldNotFoundException, AccessDeniedSecurityException {
+        final Mindmap result = mindmapService.findMindmapById(findMapId(id));
         if (result == null) {
             throw new MapCouldNotFoundException("Map could not be found. Id:" + id);
         }
         return result;
     }
 
+    /**
+     * The id in the database of the map a request names by its hash. Without one, the answer is the same as
+     * for a map the caller can not read: it does not tell which maps exist.
+     */
+    private int findMapId(@NotNull String id) {
+        return mindmapService.findMapId(id)
+                .orElseThrow(() -> new AuthorizationDeniedException("Map could not be found. Id:" + id));
+    }
+
     @PreAuthorize("isAuthenticated() and hasRole('ROLE_USER')")
     @RequestMapping(method = RequestMethod.PUT, value = "/{id}/title", consumes = { "text/plain" }, produces = {
             "application/json" })
     @ResponseStatus(value = HttpStatus.NO_CONTENT)
-    public void updateTitle(@RequestBody String title, @PathVariable int id) throws WiseMappingException {
+    public void updateTitle(@RequestBody String title, @PathVariable String id) throws WiseMappingException {
 
         final Mindmap mindMap = findMindmapById(id);
         final Account user = Utils.getUser(true);
+        checkCanEdit(mindMap, user);
 
         // Check if showcase mode is enabled - if so, disable rename
         if (isShowcaseModeEnabled(mindMap, user)) {
@@ -480,7 +535,7 @@ public class MindmapController {
     @RequestMapping(method = RequestMethod.POST, value = "/{id}/collabs/", consumes = {
             "application/json" }, produces = { "application/json" })
     @ResponseStatus(value = HttpStatus.NO_CONTENT)
-    public void updateCollabs(@PathVariable int id, @NotNull @RequestBody RestCollaborationList restCollabs)
+    public void updateCollabs(@PathVariable String id, @NotNull @RequestBody RestCollaborationList restCollabs)
             throws CollaborationException, MapCouldNotFoundException, AccessDeniedSecurityException,
             InvalidEmailException, TooManyInactiveAccountsExceptions {
         final Mindmap mindMap = findMindmapById(id);
@@ -536,7 +591,7 @@ public class MindmapController {
     @RequestMapping(method = RequestMethod.PUT, value = "/{id}/collabs/", consumes = {
             "application/json" }, produces = { "application/json" })
     @ResponseStatus(value = HttpStatus.NO_CONTENT)
-    public void addCollab(@PathVariable int id, @NotNull @RequestBody RestCollaborationList restCollabs)
+    public void addCollab(@PathVariable String id, @NotNull @RequestBody RestCollaborationList restCollabs)
             throws CollaborationException, MapCouldNotFoundException, AccessDeniedSecurityException,
             InvalidEmailException, TooManyInactiveAccountsExceptions, OwnerCannotChangeException {
         final Mindmap mindMap = findMindmapById(id);
@@ -562,7 +617,7 @@ public class MindmapController {
             throw new InvalidEmailException(String.join(", ", invalidEmails));
         }
 
-        // Has any role changed ?. Just removed it.
+        // Has any role changed ?
         final Map<String, Collaboration> collabByEmail = mindMap
                 .getCollaborations()
                 .stream()
@@ -593,10 +648,8 @@ public class MindmapController {
                     throw new OwnerCannotChangeException(collabEmail);
                 }
 
-                // This is collaboration that with different newRole, try to change it ...
-                if (currentCollab != null) {
-                    mindmapService.removeCollaboration(mindMap, currentCollab);
-                }
+                // One that is there gets its new role in place: removing it first took the person off the map for a
+                // moment, and lost their labels and star.
                 mindmapService.addCollaboration(mindMap, collabEmail, newRole, restCollabs.getMessage());
 
                  // Track mindmap sharing (role change is also a sharing event)
@@ -607,9 +660,16 @@ public class MindmapController {
 
     @PreAuthorize("isAuthenticated() and hasRole('ROLE_USER')")
     @RequestMapping(method = RequestMethod.GET, value = "/{id}/collabs", produces = { "application/json" })
-    public RestCollaborationList retrieveList(@PathVariable int id)
+    public RestCollaborationList retrieveList(@PathVariable String id)
             throws MapCouldNotFoundException, AccessDeniedSecurityException {
         final Mindmap mindMap = findMindmapById(id);
+
+        // It has the email of everybody: that a map is public does not make them public.
+        final Account user = Utils.getUser(true);
+        final boolean isShared = mindMap.isCreator(user) || mindMap.findCollaboration(user).isPresent();
+        if (!isShared && !mindmapService.isAdmin(user)) {
+            throw new AccessDeniedSecurityException(mindMap.getId(), user);
+        }
 
         final Set<Collaboration> collaborations = mindMap.getCollaborations();
         final List<RestCollaboration> collabs = new ArrayList<>();
@@ -627,8 +687,9 @@ public class MindmapController {
     @RequestMapping(method = RequestMethod.PUT, value = "/{id}/description", consumes = { "text/plain" }, produces = {
             "application/json" })
     @ResponseStatus(value = HttpStatus.NO_CONTENT)
-    public void updateDescription(@RequestBody String description, @PathVariable int id) throws WiseMappingException {
+    public void updateDescription(@RequestBody String description, @PathVariable String id) throws WiseMappingException {
         final Mindmap mindmap = findMindmapById(id);
+        checkCanEdit(mindmap, Utils.getUser(true));
         mindmap.setDescription(description);
         mindmapService.updateMindmap(mindmap, false);
     }
@@ -637,7 +698,7 @@ public class MindmapController {
     @RequestMapping(method = RequestMethod.PUT, value = "/{id}/publish", consumes = { "application/json" }, produces = {
             "application/json" })
     @ResponseStatus(value = HttpStatus.NO_CONTENT)
-    public void updatePublishState(@RequestBody Map<String, Boolean> request, @PathVariable int id)
+    public void updatePublishState(@RequestBody Map<String, Boolean> request, @PathVariable String id)
             throws WiseMappingException {
         // application/json format: {"isPublic": true} or {"isPublic": false}
         Boolean isPublic = request.get("isPublic");
@@ -647,7 +708,7 @@ public class MindmapController {
         updatePublishStateInternal(isPublic, id);
     }
 
-    private void updatePublishStateInternal(Boolean isPublic, int id) throws WiseMappingException {
+    private void updatePublishStateInternal(Boolean isPublic, String id) throws WiseMappingException {
         final Mindmap mindMap = findMindmapById(id);
 
         final Account user = Utils.getUser();
@@ -699,7 +760,7 @@ public class MindmapController {
     @PreAuthorize("isAuthenticated() and hasRole('ROLE_USER')")
     @RequestMapping(method = RequestMethod.DELETE, value = "/{id}")
     @ResponseStatus(value = HttpStatus.NO_CONTENT)
-    public void deleteMapById(@PathVariable int id) throws WiseMappingException {
+    public void deleteMapById(@PathVariable String id) throws WiseMappingException {
         final Account user = Utils.getUser();
         final Mindmap mindmap = findMindmapById(id);
         mindmapService.removeMindmap(mindmap, user);
@@ -708,7 +769,7 @@ public class MindmapController {
     @PreAuthorize("isAuthenticated() and hasRole('ROLE_USER')")
     @RequestMapping(method = RequestMethod.DELETE, value = "/{id}/collabs")
     @ResponseStatus(value = HttpStatus.NO_CONTENT)
-    public void deleteCollabByEmail(@PathVariable int id, @RequestParam(required = false) String email)
+    public void deleteCollabByEmail(@PathVariable String id, @RequestParam(required = false) String email)
             throws WiseMappingException {
         logger.debug("Deleting collaborator permission");
 
@@ -742,7 +803,7 @@ public class MindmapController {
     @RequestMapping(method = RequestMethod.PUT, value = "/{id}/starred", consumes = { "text/plain" }, produces = {
             "application/json" })
     @ResponseStatus(value = HttpStatus.NO_CONTENT)
-    public void updateStarredState(@RequestBody String value, @PathVariable int id) throws WiseMappingException {
+    public void updateStarredState(@RequestBody String value, @PathVariable String id) throws WiseMappingException {
 
         logger.debug("Update starred: {}", value);
         final Mindmap mindmap = findMindmapById(id);
@@ -761,7 +822,7 @@ public class MindmapController {
     @PreAuthorize("isAuthenticated() and hasRole('ROLE_USER')")
     @RequestMapping(method = RequestMethod.GET, value = "/{id}/starred", produces = { "text/plain" })
     @ResponseBody
-    public String fetchStarred(@PathVariable int id) throws WiseMappingException {
+    public String fetchStarred(@PathVariable String id) throws WiseMappingException {
         final Mindmap mindmap = findMindmapById(id);
         final Account user = Utils.getUser();
 
@@ -811,9 +872,9 @@ public class MindmapController {
 
         // Parse and validate the whole id list up-front. A malformed id is a client error (400) and
         // must not be reported as a permission problem (403).
-        final List<Integer> mapIds = parseMapIds(ids);
+        final List<String> mapIds = parseMapIds(ids);
 
-        for (final Integer mapId : mapIds) {
+        for (final String mapId : mapIds) {
             final Mindmap mindmap = findMindmapById(mapId);
             mindmapService.removeMindmap(mindmap, user);
         }
@@ -824,26 +885,25 @@ public class MindmapController {
      *
      * @param ids the raw request parameter.
      * @return the parsed identifiers, in the order they were supplied.
-     * @throws IllegalArgumentException if the list is empty or contains a non numeric identifier.
+     * @throws IllegalArgumentException if the list is empty or contains a malformed identifier.
      */
     @NotNull
-    private List<Integer> parseMapIds(@Nullable final String ids) {
+    private List<String> parseMapIds(@Nullable final String ids) {
         if (ids == null || ids.isBlank()) {
             throw new IllegalArgumentException("No map identifier has been supplied. Maps to be deleted:" + ids);
         }
 
-        final List<Integer> result = new ArrayList<>();
+        final List<String> result = new ArrayList<>();
         for (final String mapId : ids.split(",", -1)) {
             final String candidate = mapId.trim();
             if (candidate.isEmpty()) {
                 throw new IllegalArgumentException("Map identifier can not be empty. Maps to be deleted:" + ids);
             }
-            try {
-                result.add(Integer.valueOf(candidate));
-            } catch (final NumberFormatException e) {
+            if (!MapHash.isValid(candidate)) {
                 logger.warn("Invalid map identifier supplied on batch delete: {}", candidate);
-                throw new IllegalArgumentException("Map identifier must be numeric. Invalid value:" + candidate);
+                throw new IllegalArgumentException("Map identifier is not valid. Invalid value:" + candidate);
             }
+            result.add(candidate);
         }
         return result;
     }
@@ -885,10 +945,9 @@ public class MindmapController {
         if (mapXml == null || mapXml.isEmpty()) {
             mapXml = Mindmap.getDefaultMindmapXml(mindmap.getTitle(), layout != null ? layout : MapLayout.MINDMAP);
         }
-        mindmap.setXmlStr(mapXml);
-
         // Validate HTML content in notes
-        htmlContentValidator.validateHtmlContent(mindmap);
+        htmlContentValidator.validateMapXml(mindmap.getId(), mapXml);
+        mindmap.setXmlStr(mapXml);
 
         // Check for spam content during creation
         if (mindmap.isPublic()) {
@@ -915,15 +974,15 @@ public class MindmapController {
         metricsService.trackMindmapCreation(mindmap, user, "new");
 
         // Return the new created map ...
-        response.setHeader("Location", "/api/restful/maps/" + mindmap.getId());
-        response.setHeader("ResourceId", Integer.toString(mindmap.getId()));
+        response.setHeader("Location", "/api/restful/maps/" + mindmap.getHash());
+        response.setHeader("ResourceId", mindmap.getHash());
     }
 
     @PreAuthorize("isAuthenticated() and hasRole('ROLE_USER')")
     @RequestMapping(method = RequestMethod.POST, value = "/{id}", consumes = { "application/json" }, produces = {
             "application/json", "text/plain" })
     @ResponseStatus(value = HttpStatus.CREATED)
-    public void createDuplicate(@RequestBody RestMindmapInfo restMindmap, @PathVariable int id,
+    public void createDuplicate(@RequestBody RestMindmapInfo restMindmap, @PathVariable String id,
             @NotNull HttpServletResponse response) throws WiseMappingException {
         // Check if user is suspended - suspended users cannot duplicate maps
         final Account user = Utils.getUser(true);
@@ -966,16 +1025,17 @@ public class MindmapController {
         metricsService.trackMindmapCreation(clonedMap, user, "duplicate");
 
         // Return the new created map ...
-        response.setHeader("Location", "/api/restful/maps/" + clonedMap.getId());
-        response.setHeader("ResourceId", Integer.toString(clonedMap.getId()));
+        response.setHeader("Location", "/api/restful/maps/" + clonedMap.getHash());
+        response.setHeader("ResourceId", clonedMap.getHash());
     }
 
     @PreAuthorize("isAuthenticated() and hasRole('ROLE_USER')")
     @RequestMapping(method = RequestMethod.DELETE, value = "/{id}/labels/{lid}")
     @ResponseStatus(value = HttpStatus.NO_CONTENT)
-    public void removeLabelFromMap(@PathVariable int id, @PathVariable int lid) throws WiseMappingException {
-        final Account user = Utils.getUser();
+    public void removeLabelFromMap(@PathVariable String id, @PathVariable int lid) throws WiseMappingException {
+        final Account user = Utils.getUser(true);
         final Mindmap mindmap = findMindmapById(id);
+        checkCanEdit(mindmap, user);
         final MindmapLabel label = labelService.findLabelById(lid, user);
 
         if (label == null) {
@@ -989,61 +1049,50 @@ public class MindmapController {
     @PreAuthorize("isAuthenticated() and hasRole('ROLE_USER')")
     @RequestMapping(method = RequestMethod.POST, value = "/{id}/labels", consumes = { "application/json" })
     @ResponseStatus(value = HttpStatus.OK)
-    public void updateLabel(@PathVariable int id, @RequestBody int lid) throws WiseMappingException {
-        final Account user = Utils.getUser();
+    public void updateLabel(@PathVariable String id, @RequestBody int lid) throws WiseMappingException {
+        final Account user = Utils.getUser(true);
+        final Mindmap mindmap = findMindmapById(id);
+        checkCanEdit(mindmap, user);
         final MindmapLabel label = labelService.findLabelById(lid, user);
         if (label == null) {
             throw new LabelCouldNotFoundException("Label could not be found. Id: " + lid);
         }
 
-        final Mindmap mindmap = findMindmapById(id);
         mindmap.addLabel(label);
         mindmapService.updateMindmap(mindmap, false);
     }
 
     /**
-     * To be called before a request changes the content of the map: the account must be able to edit it,
-     * and nobody else may be editing it.
+     * To be called before a request changes anything of the map. The map is a managed entity: what is set on it
+     * reaches the database even when the service then refuses the update.
      */
-    private void checkCanSaveContent(@NotNull Mindmap mindmap, @NotNull Account user) throws WiseMappingException {
+    private void checkCanEdit(@NotNull Mindmap mindmap, @NotNull Account user) throws WiseMappingException {
         if (!mindmapService.hasPermissions(user, mindmap, CollaborationRole.EDITOR)) {
             throw new AccessDeniedSecurityException(mindmap.getId(), user);
         }
-        mapRoomService.takeSeatToSave(mindmap.getId(), user);
     }
 
     /**
-     * Refuses a save that would undo what somebody else saved: its map was loaded before that. The last
-     * save of the tabs of a single account wins.
+     * Refuses a save that would undo what was saved after its map was loaded, also by the same account: from
+     * another of its tabs, or by the API with the changes of several people, which has the account of the last one.
      *
      * @param base the version that was edited; not checked without one
+     * @param xml  what is to be saved: when the database already has it, its answer was lost and it is sent again
      */
-    private void checkIsLastVersion(int mapId, @Nullable String base, @NotNull Account user)
+    private void checkIsLastVersion(int mapId, @Nullable String base, @Nullable String xml, @NotNull Account user)
             throws MapChangedException {
         final Optional<SavedVersion> saved = base != null ? mindmapService.findSavedVersion(mapId) : Optional.empty();
-        if (saved.isPresent() && !saved.get().version().equals(base) && !saved.get().isSavedBy(user.getId())) {
+        if (saved.isEmpty() || saved.get().version().equals(base)) {
+            return;
+        }
+        if (xml == null || !saved.get().version().equals(MapVersion.of(xml.getBytes(StandardCharsets.UTF_8)))) {
             throw new MapChangedException(mapId, user);
         }
     }
 
     private void saveMindmapDocument(boolean minor, @NotNull final Mindmap mindMap, @NotNull final Account user)
             throws WiseMappingException {
-        final Calendar now = Calendar.getInstance();
-        mindMap.setLastModificationTime(now);
-        mindMap.setLastEditor(user);
-
-        // Check for spam content during updates
-        if (mindMap.isPublic()) {
-            SpamDetectionResult spamResult = spamDetectionService.detectSpam(mindMap, "update");
-            if (spamResult.isSpam()) {
-                // If the map is currently public but now detected as spam, make it private
-                mindMap.setPublic(false);
-                mindMap.setSpamDetected(true);
-                mindMap.setSpamDescription(spamResult.getDetails());
-                // Get strategy name as enum
-                mindMap.setSpamTypeCode(spamResult.getStrategyType());
-            }
-        }
+        contentStamp.stamp(mindMap, user);
         mindmapService.updateMindmap(mindMap, !minor);
     }
 

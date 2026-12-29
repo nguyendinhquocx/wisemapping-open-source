@@ -246,6 +246,20 @@ public class InactiveMindmapMigrationServiceTest {
     }
 
     @Test
+    void testMigratesAllTheMapsOfAUserWithSeveralPages() {
+        // A migrated map leaves the list of its user, so the next page must not skip those that move up.
+        for (int i = 0; i < 25; i++) {
+            createTestMindmap("Map " + i, inactiveUser1);
+        }
+        entityManager.flush();
+
+        inactiveMindmapMigrationService.processInactiveMindmapMigration();
+
+        assertEquals(0, mindmapManager.findByCreator(inactiveUser1.getId()).size());
+        assertEquals(27, inactiveMindmapManager.findByCreator(inactiveUser1).size());
+    }
+
+    @Test
     void testNoInactiveUsersFound() {
         // Create only active users
         Account activeUser2 = createTestUser("active2@test.com", "Active", "User2");
@@ -382,6 +396,8 @@ public class InactiveMindmapMigrationServiceTest {
         originalMindmap.setPublic(true);
         mindmapManager.saveMindmap(originalMindmap);
         entityManager.flush();
+        final String hash = originalMindmap.getHash();
+        assertNotNull(hash);
 
         // Migrate to inactive
         inactiveMindmapMigrationService.processInactiveMindmapMigration();
@@ -406,6 +422,7 @@ public class InactiveMindmapMigrationServiceTest {
         
         assertNotNull(detailedRestoredMindmap, "Should find the detailed mindmap");
         assertEquals("Important description", detailedRestoredMindmap.getDescription());
+        assertEquals(hash, detailedRestoredMindmap.getHash(), "The links of the map must open it again");
         assertTrue(detailedRestoredMindmap.isPublic());
         assertEquals(inactiveUser1.getId(), detailedRestoredMindmap.getCreator().getId());
         assertEquals(inactiveUser1.getId(), detailedRestoredMindmap.getLastEditor().getId());

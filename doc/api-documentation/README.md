@@ -111,6 +111,7 @@ http://localhost:8080/api/restful
 | GET | `/maps/{id}` | Get mindmap details | Yes |
 | PUT | `/maps/{id}` | Update mindmap properties | Yes |
 | DELETE | `/maps/{id}` | Delete mindmap | Yes |
+| GET | `/maps/legacy/{number}` | Get the `id` of a map from the number in an old link | No* |
 | GET | `/maps/{id}/metadata` | Get mindmap metadata | No* |
 | PUT | `/maps/{id}/document` | Update mindmap document | Yes |
 | GET | `/maps/{id}/document/xml` | Get mindmap XML | Yes |
@@ -129,9 +130,15 @@ http://localhost:8080/api/restful
 
 *No authentication required for public mindmaps
 
+The `{id}` of a map, here, in the live room and in the `id` and `ResourceId` of the answers, is its hash: 32 hexadecimal digits, made at random when the map is created. The number the map has in the database is not accepted. Maps created before the hash have links with that number: `GET /maps/legacy/{number}` answers `{"id": "<hash>"}` for one the caller can see, and `403` for any other, the number of a newer map included.
+
 One account edits a map at a time. An endpoint that writes the content of a map (`PUT /maps/{id}/document`, `PUT /maps/{id}/document/xml`, `PUT /maps/{id}` with `xml`, `POST /maps/{id}/history/{hid}`) answers `409 Conflict` while somebody else is editing it. If nobody is, the save makes the caller the editor for two minutes.
 
-`GET /maps/{id}/document/xml` and `PUT /maps/{id}/document` answer with the version of the content in the `X-Map-Version` header (`version` in `GET /maps/{id}/metadata?xml=true`). Send it back in the same header of `PUT /maps/{id}/document`: the save is refused with `409 Conflict` if another account changed the map after that version. Without it nothing is checked. The `base` query parameter does the same, for older clients.
+`GET /maps/{id}/document/xml` and `PUT /maps/{id}/document` answer with the version of the content in the `X-Map-Version` header (`version` in `GET /maps/{id}/metadata?xml=true`). Send it back in the same header of `PUT /maps/{id}/document`: the save is refused with `409 Conflict` if the map changed after that version, whoever did it, unless the map already has exactly the content that is sent. Read the map again, and save on top of it. Without it nothing is checked. The `base` query parameter does the same, for older clients. While several people edit the map (see the live room below) the API keeps it: this `PUT` is refused with `409 Conflict`, and `GET /maps/{id}/document/xml` has the last change of the map it returns in the `X-Map-Sequence: <epoch>:<seq>` header.
+
+The previous version goes to the history of the map before a save when its last entry is more than 10 minutes old, when the map had not changed for 10 minutes, when the save has `minor=false`, or when an old version takes its place.
+
+A map has at most 4,000 topics, and 500 levels when several people edit it. Each note has at most 10,000 characters by default and fewer than 10 links.
 
 #### Live room of a map (STOMP)
 
@@ -139,20 +146,41 @@ The people who have a map open share a room over STOMP on the WebSocket `/api/ws
 
 | Frame | Destination | Purpose |
 |-------|-------------|---------|
-| SUBSCRIBE | `/topic/maps/{id}` | `presence` (who is there, who edits) and `saved` events |
+| SUBSCRIBE | `/topic/maps/{id}` | What happens on the map, by `type`: see the next table |
+| SUBSCRIBE | `/topic/maps/{id}/actions` | Each accepted change: `{"copy", "number", "epoch", "seq", "action"}`. One that was not accepted: `{"copy", "number", "rejected": true, "reason"}`. `reason` is `locked` (somebody works on that), `permission`, `rate` (too many in a second), `size` (the map would have too many topics or levels) or `content` (not valid, or not allowed in a map); there may be others |
+| SUBSCRIBE | `/topic/maps/{id}/activity` | What each one is doing: selected topics, text being typed |
 | SUBSCRIBE | `/topic/maps/{id}/cursors` | Cursor positions, in map coordinates |
-| SUBSCRIBE | `/app/maps/{id}/room` | Join. Replies once with the caller's ids, the presence, the `version` of the map's content and whether the caller saved it (`savedByMe`). Subscribe to the two topics first, so that nothing is missed |
+| SUBSCRIBE | `/app/maps/{id}/room` | Join. Replies once: see below. Subscribe to the topics before it, so that nothing is missed |
+| SEND | `/app/maps/{id}/action` | A change: `{"copy": "c1", "number": 7, "epoch": 3, "action": {...}}`. Only while the map is live |
+| SEND | `/app/maps/{id}/lock` | Works on some topics: `{"request": 4, "kind": "TEXT", "topics": [3], "target": null}`. `kind` is `TEXT`, `NOTE`, `LINK` or `DRAG`; `target` is where they are dragged to. Without `kind`, on none. Send it again at least every 90 s while it lasts |
+| SEND | `/app/maps/{id}/activity` | `{"topics": [3], "editing": 3, "text": "Dra"}`, with nulls when nothing is typed |
 | SEND | `/app/maps/{id}/cursor` | The caller's cursor: `{"x": 10, "y": 20}`, or nulls when it is off the map |
-| SEND | `/app/maps/{id}/claim` | Become the editor, if nobody is and the caller has the editor role |
+| SEND | `/app/maps/{id}/claim` | Become the editor, when only one can edit, nobody does and the caller has the editor role |
 | SEND | `/app/maps/{id}/leave` | Leave the room |
 
-The first collaborator with the editor role to enter becomes the editor; a viewer never does. Presence messages carry a growing `version`: ignore one older than the last received. Rooms live in the memory of the API, so they need a single API instance.
+| `type` | Purpose |
+|--------|---------|
+| `presence` | Who is there. `shared` tells that everybody who can edit does. Otherwise one person does, the one with `editing` |
+| `live` | The API keeps the map from now on: `epoch`, `seq`, and the `version` in the database it starts from |
+| `live-ended` | It does not any more. Everything up to `seq` is saved as `version` |
+| `saved` | The database has the map up to `seq`, as `version`. `epoch` is 0 when a browser saved it |
+| `locks` | Everything being worked on, by whom, and the `refused` request, if any |
+
+**Joining.** The `SUBSCRIBE` to the room takes these headers: `shares: true` (the page can edit along with others; without it one person edits at a time), `copy` (a name for this open copy of the map, up to 40 letters, digits and dashes) and, after a cut, `position: <epoch>:<seq>` (the last change it has). The reply has the caller's `personId` and `cursorId`, the `presence`, the `version` of the map in the database and, for the ids of new topics, `idSlot` and `idSlots`: the ids given by a tab leave the rest `idSlot` when divided by `idSlots`. While the map is live, `live` has its `epoch`, `seq` and `savedSeq`, the last number `accepted` of the copy, the `locks`, and the `actions` the copy lacks; when they are null, download the map.
+
+**Order.** `seq` grows by one with each accepted change, and starts again with each `epoch`. Play the changes in that order, the own ones included. With one missing, or in another epoch, download the map: `X-Map-Sequence` tells where to go on from. A change sent with an old `epoch`, or when the map is not live any more, is dropped: send it again. Any other gets an answer; one sent again gets the same answer as the first time.
+
+A map is live while two or more tabs with `shares: true` have it open and somebody can edit it. Only collaborators with the editor role change it; the API checks each change. Presence and locks carry a growing `version`: ignore one older than the last received. A message over 512 KB closes the connection, and a tab that sends more than 300 changes in a second has the rest rejected.
+
+**When the API ends the connection.** After a STOMP `ERROR` frame do not connect again: the caller may not be there, because the map was deleted or is not shared with them, the account was suspended, or the browser sends too much. After any other end, such as when the database did not answer, connect and join again.
+
+Maps and rooms live in the memory of the API, so they need a single API instance.
 
 ### Collaboration
 
 | Method | Endpoint | Description | Auth Required |
 |--------|----------|-------------|---------------|
-| GET | `/maps/{id}/collabs` | Get mindmap collaborators | Yes |
+| GET | `/maps/{id}/collabs` | Get mindmap collaborators, with their emails. `403 Forbidden` for whoever the map is not shared with, also when it is public | Yes |
 | POST | `/maps/{id}/collabs` | Add collaborators | Yes |
 | PUT | `/maps/{id}/collabs` | Update collaborators | Yes |
 | DELETE | `/maps/{id}/collabs` | Remove collaborator | Yes |
@@ -186,6 +214,9 @@ The first collaborator with the editor role to enter becomes the editor; a viewe
 | PUT | `/admin/maps/{id}/spam` | Update spam status | Admin |
 | GET | `/admin/system/info` | Get system information | Admin |
 | GET | `/admin/system/health` | Get system health | Admin |
+| GET | `/admin/jobs` | Get the scheduled jobs, with their next and last runs | Admin |
+| GET | `/admin/jobs/runs` | Get the runs of the jobs (`jobId`, `page`, `pageSize`) | Admin |
+| POST | `/admin/jobs/{id}/runs` | Start a job now | Admin |
 
 ### Configuration
 

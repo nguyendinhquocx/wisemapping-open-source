@@ -24,19 +24,23 @@ import java.util.List;
 public class HistoryPurgeService {
 
     private static final Logger logger = LoggerFactory.getLogger(HistoryPurgeService.class);
+    private static final String JOB_NAME = "history_cleanup";
     private static final int MIN_BATCH_SIZE = 1;
     private static final int MAX_BATCH_SIZE = 500;
 
     @Autowired
     private MindmapManager mindmapManager;
 
+    @Autowired
+    private MetricsService metricsService;
+
     @Value("${app.batch.history-cleanup.enabled:true}")
     private boolean enabled;
 
-    @Value("${app.batch.history-cleanup.phase1-lower-boundary-years:3}")
+    @Value("${app.batch.history-cleanup.phase1-lower-boundary-years:2}")
     private int phase1LowerBoundaryYears;
 
-    @Value("${app.batch.history-cleanup.phase1-upper-boundary-years:17}")
+    @Value("${app.batch.history-cleanup.phase1-upper-boundary-years:1}")
     private int phase1UpperBoundaryYears;
 
     @Value("${app.batch.history-cleanup.phase2-lower-boundary-years:1}")
@@ -89,7 +93,7 @@ public class HistoryPurgeService {
 
         // First, let's check if there are any mindmaps with history at all
         try {
-            List<Integer> sampleMindmapIds = mindmapManager.getMindmapIdsWithHistory(0, 5);
+            List<Integer> sampleMindmapIds = mindmapManager.getMindmapIdsWithHistory(Integer.MIN_VALUE, 5);
             logger.debug("Found {} mindmaps with history entries (sample of first 5: {})", 
                        sampleMindmapIds.size(), sampleMindmapIds);
             
@@ -99,8 +103,6 @@ public class HistoryPurgeService {
             
             if (sampleMindmapIds.isEmpty()) {
                 logger.warn("No mindmaps with history found - this is unexpected if history tracking is enabled!");
-                logger.debug("Phase 1 would normally process old mindmaps (3-17 years old), but they need history entries to exist first");
-                logger.debug("Phase 2 would normally process recent mindmaps (newer than 1 year) to limit history entries");
                 return 0;
             }
         } catch (Exception e) {
@@ -174,33 +176,22 @@ public class HistoryPurgeService {
      * @return total number of history entries deleted
      */
     private int processMindmapsWithStrategies(HistoryCleanupContext context, HistoryCleanupHandler firstHandler) {
-        int offset = 0;
+        // By id and not by position: a map whose history is removed leaves the list, and others would be skipped.
+        int lastId = Integer.MIN_VALUE;
         List<Integer> mindmapIds;
 
         do {
             // Get a batch of unique mindmap IDs that have history
-            logger.debug("Fetching batch of mindmaps with history - offset: {}, batchSize: {}", offset, context.getBatchSize());
-            mindmapIds = mindmapManager.getMindmapIdsWithHistory(offset, context.getBatchSize());
+            logger.debug("Fetching batch of mindmaps with history - after id: {}, batchSize: {}", lastId, context.getBatchSize());
+            mindmapIds = mindmapManager.getMindmapIdsWithHistory(lastId, context.getBatchSize());
             logger.debug("Retrieved {} mindmap IDs in this batch", mindmapIds.size());
 
             for (Integer mindmapId : mindmapIds) {
-                context.incrementProcessed();
-
-                Calendar lastModificationTime = mindmapManager.getMindmapLastModificationTime(mindmapId);
-
-                if (lastModificationTime != null) {
-                    logger.debug("Processing mindmap {} with lastModificationTime: {}", mindmapId, lastModificationTime.getTime());
-                    // Process through the chain of responsibility
-                    int deleted = processMindmapThroughChain(context, firstHandler, mindmapId, lastModificationTime);
-                    context.addDeleted(deleted);
-                    if (deleted > 0) {
-                        logger.debug("Deleted {} history entries for mindmap {}", deleted, mindmapId);
-                    } else {
-                        logger.debug("No history entries deleted for mindmap {} - no phase could handle it", mindmapId);
-                    }
-                } else {
-                    logger.debug("Skipping mindmap {} - no lastModificationTime", mindmapId);
-                    context.incrementSkipped();
+                try {
+                    processMindmap(context, firstHandler, mindmapId);
+                } catch (RuntimeException e) {
+                    metricsService.trackJobMapProcessed(JOB_NAME, "failed");
+                    throw e; // It ends the run
                 }
             }
 
@@ -209,13 +200,37 @@ public class HistoryPurgeService {
                     context.getTotalProcessed(), context.getPhase1Processed(), context.getPhase2Processed(), 
                     context.getTotalSkipped(), context.getTotalDeleted());
 
-            offset += context.getBatchSize();
+            if (!mindmapIds.isEmpty()) {
+                lastId = mindmapIds.getLast();
+            }
         } while (mindmapIds.size() == context.getBatchSize()); // Continue while we get a full batch
 
         logger.debug("Two-phase history cleanup batch processing completed: processed={}, skipped={}, deleted={}",
                 context.getTotalProcessed(), context.getTotalSkipped(), context.getTotalDeleted());
 
         return context.getTotalDeleted();
+    }
+
+    private void processMindmap(HistoryCleanupContext context, HistoryCleanupHandler firstHandler, int mindmapId) {
+        context.incrementProcessed();
+
+        Calendar lastModificationTime = mindmapManager.getMindmapLastModificationTime(mindmapId);
+
+        if (lastModificationTime != null) {
+            logger.debug("Processing mindmap {} with lastModificationTime: {}", mindmapId, lastModificationTime.getTime());
+            // Process through the chain of responsibility
+            int deleted = processMindmapThroughChain(context, firstHandler, mindmapId, lastModificationTime);
+            context.addDeleted(deleted);
+            if (deleted > 0) {
+                logger.debug("Deleted {} history entries for mindmap {}", deleted, mindmapId);
+            } else {
+                logger.debug("No history entries deleted for mindmap {} - no phase could handle it", mindmapId);
+            }
+        } else {
+            logger.debug("Skipping mindmap {} - no lastModificationTime", mindmapId);
+            context.incrementSkipped();
+            metricsService.trackJobMapProcessed(JOB_NAME, "skipped");
+        }
     }
 
     /**
@@ -238,8 +253,10 @@ public class HistoryPurgeService {
                 // Track which phase processed this map
                 if (handlerIndex == 1) {
                     context.incrementPhase1Processed();
+                    metricsService.trackJobMapProcessed(JOB_NAME, "history_removed");
                 } else if (handlerIndex == 2) {
                     context.incrementPhase2Processed();
+                    metricsService.trackJobMapProcessed(JOB_NAME, "history_limited");
                 }
                 return deleted;
             }
@@ -252,6 +269,7 @@ public class HistoryPurgeService {
             }
         }
 
+        metricsService.trackJobMapProcessed(JOB_NAME, "skipped");
         return 0; // No handler could process this mindmap
     }
 

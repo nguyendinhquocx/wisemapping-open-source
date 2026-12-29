@@ -36,6 +36,13 @@ public interface MindmapManager {
     @Nullable
     Mindmap getMindmapById(int mindmapId);
 
+    /**
+     * The map as the database has it now. The session of a request keeps the one it read first, also after somebody
+     * else saved it. Everything that the session had is detached: what was set and not saved is lost.
+     */
+    @Nullable
+    Mindmap reloadMindmap(int id);
+
     Mindmap getMindmapByTitle(final String name, final Account user);
 
     void addCollaborator(Collaborator collaborator);
@@ -243,11 +250,11 @@ public interface MindmapManager {
      * are left alone. Paged by id, so maps updated by one page do not shift the next.
      * @param cutoffDate only return mindmaps created at or after this date
      * @param currentVersion only return mindmaps scanned at a lower version
-     * @param afterId only return mindmaps with an id greater than this (-1 for the first page)
+     * @param beforeId only return mindmaps with an id lower than this ({@link Integer#MAX_VALUE} for the first page)
      * @param limit maximum number of results to return
-     * @return the ids of the mindmaps to scan, ascending: the caller loads each map, so a page holds no map content
+     * @return the ids of the mindmaps to scan, the newest first: the caller loads each map, so a page holds no map content
      */
-    List<Integer> findMindmapIdsNeedingSpamDetection(java.util.Calendar cutoffDate, int currentVersion, int afterId, int limit);
+    List<Integer> findMindmapIdsNeedingSpamDetection(java.util.Calendar cutoffDate, int currentVersion, int beforeId, int limit);
 
     /**
      * Count the mindmaps {@link #findMindmapIdsNeedingSpamDetection} would return, unpaged.
@@ -278,11 +285,11 @@ public interface MindmapManager {
     /**
      * Get all mindmap IDs that have history entries, for batch processing
      * 
-     * @param offset starting position for pagination
+     * @param afterId only the maps with a higher ID, in order: the last one of the previous batch
      * @param batchSize maximum number of IDs to return
      * @return list of mindmap IDs that have history
      */
-    List<Integer> getMindmapIdsWithHistory(int offset, int batchSize);
+    List<Integer> getMindmapIdsWithHistory(int afterId, int batchSize);
 
     /**
      * Get the last modification time of a mindmap
@@ -292,6 +299,14 @@ public interface MindmapManager {
      */
     @Nullable
     Calendar getMindmapLastModificationTime(int mindmapId);
+
+    /** The id of the mindmap with that hash. */
+    @NotNull
+    Optional<Integer> findMindmapId(@NotNull String hash);
+
+    /** The hash of a mindmap. */
+    @NotNull
+    Optional<String> findMindmapHash(int mindmapId);
 
     /**
      * What is saved of a mindmap now, and by whom. Always queried: a mindmap that is already loaded in
@@ -405,11 +420,11 @@ public interface MindmapManager {
     /**
      * Find mindmap IDs created by a specific user (memory-efficient for batch processing)
      * @param userId the user ID
-     * @param offset pagination offset
+     * @param afterId only IDs greater than this one: the last of the page before
      * @param limit pagination limit
-     * @return list of mindmap IDs created by the user
+     * @return list of mindmap IDs created by the user, in ascending order
      */
-    List<Integer> findMindmapIdsByCreator(int userId, int offset, int limit);
+    List<Integer> findMindmapIdsByCreator(int userId, int afterId, int limit);
 
     /**
      * Remove history entries for a specific mindmap
