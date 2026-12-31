@@ -25,6 +25,8 @@ import com.wisemapping.model.BatchJobRun.Trigger;
 import com.wisemapping.service.HistoryPurgeService;
 import com.wisemapping.service.InactiveMindmapMigrationService;
 import com.wisemapping.service.InactiveUserService;
+import com.wisemapping.service.MapContentCleanupService;
+import com.wisemapping.service.MapContentMigrationService;
 import com.wisemapping.service.SpamDetectionBatchService;
 import com.wisemapping.service.SpamUserSuspensionService;
 import org.jetbrains.annotations.NotNull;
@@ -53,37 +55,50 @@ import java.util.Set;
  * Runs the scheduled jobs and keeps a record of each run, whoever starts it: the schedule, the start of the server
  * or an administrator. A job never runs twice at a time; which ones are running is kept in memory (single API
  * instance).
+ *
+ * <p>The jobs wait for each other on one thread, except the sweep of the bucket, which has its own: a move or a
+ * release of the map contents lasts hours, and the objects discarded meanwhile would wait for it.
  */
 @Service
 public class BatchJobRunner {
     private static final Logger logger = LoggerFactory.getLogger(BatchJobRunner.class);
     private static final int MONTHS_KEPT = 6;
+    /** The thread of the sweep of the bucket, apart from that of the other jobs. */
+    public static final String SWEEP_EXECUTOR = "mapContentSweepExecutor";
 
     private final BatchJobRunManager runs;
     private final Environment environment;
     private final TaskExecutor taskExecutor;
+    private final TaskExecutor sweepExecutor;
     private final SpamDetectionBatchService spamDetection;
     private final SpamUserSuspensionService spamUserSuspension;
     private final InactiveUserService inactiveUsers;
     private final InactiveMindmapMigrationService inactiveMindmaps;
     private final HistoryPurgeService historyPurge;
+    private final MapContentCleanupService mapContentCleanup;
+    private final MapContentMigrationService mapContentMigration;
 
     private final Calendar createdAt = Calendar.getInstance();
     private final Set<BatchJob> active = Collections.synchronizedSet(EnumSet.noneOf(BatchJob.class));
 
     public BatchJobRunner(@NotNull BatchJobRunManager runs, @NotNull Environment environment,
             @NotNull @Qualifier("taskExecutor") TaskExecutor taskExecutor,
+            @NotNull @Qualifier(SWEEP_EXECUTOR) TaskExecutor sweepExecutor,
             @NotNull SpamDetectionBatchService spamDetection, @NotNull SpamUserSuspensionService spamUserSuspension,
             @NotNull InactiveUserService inactiveUsers, @NotNull InactiveMindmapMigrationService inactiveMindmaps,
-            @NotNull HistoryPurgeService historyPurge) {
+            @NotNull HistoryPurgeService historyPurge, @NotNull MapContentCleanupService mapContentCleanup,
+            @NotNull MapContentMigrationService mapContentMigration) {
         this.runs = runs;
         this.environment = environment;
         this.taskExecutor = taskExecutor;
+        this.sweepExecutor = sweepExecutor;
         this.spamDetection = spamDetection;
         this.spamUserSuspension = spamUserSuspension;
         this.inactiveUsers = inactiveUsers;
         this.inactiveMindmaps = inactiveMindmaps;
         this.historyPurge = historyPurge;
+        this.mapContentCleanup = mapContentCleanup;
+        this.mapContentMigration = mapContentMigration;
     }
 
     /** Runs the job in this thread. An error is logged and recorded, never thrown. */
@@ -100,7 +115,7 @@ public class BatchJobRunner {
     }
 
     /**
-     * Leaves the job to run in the background, after those that are running.
+     * Leaves the job to run in the background, after those that are running on its thread.
      *
      * @return the run, still waiting for its turn
      */
@@ -115,7 +130,7 @@ public class BatchJobRunner {
         boolean submitted = false;
         try {
             final BatchJobRun run = runs.save(new BatchJobRun(job.getId(), Trigger.MANUAL));
-            taskExecutor.execute(() -> {
+            executorOf(job).execute(() -> {
                 try {
                     execute(job, run);
                 } finally {
@@ -129,6 +144,11 @@ public class BatchJobRunner {
                 active.remove(job);
             }
         }
+    }
+
+    @NotNull
+    private TaskExecutor executorOf(@NotNull BatchJob job) {
+        return job == BatchJob.MAP_CONTENT_SWEEP ? sweepExecutor : taskExecutor;
     }
 
     public boolean isEnabled(@NotNull BatchJob job) {
@@ -167,7 +187,10 @@ public class BatchJobRunner {
 
         final long start = System.nanoTime();
         try {
-            final JobResult result = work(job);
+            final JobResult result = work(job, (processed, changed) -> {
+                run.progress(processed, changed);
+                record(run);
+            });
             run.succeed(elapsedMs(start), result.processed(), result.changed());
             logger.info("Job {} finished in {} ms: {} processed, {} changed", job.getId(), run.getDurationMs(),
                     result.processed(), result.changed());
@@ -184,13 +207,17 @@ public class BatchJobRunner {
     }
 
     @NotNull
-    private JobResult work(@NotNull BatchJob job) {
+    private JobResult work(@NotNull BatchJob job, @NotNull JobProgress progress) {
         return switch (job) {
             case SPAM_DETECTION -> spamDetection.processPublicMapsSpamDetection();
             case SPAM_USER_SUSPENSION -> spamUserSuspension.processSpamUserSuspension();
             case INACTIVE_USER_SUSPENSION -> inactiveUsers.processInactiveUsers();
             case INACTIVE_MINDMAP_MIGRATION -> inactiveMindmaps.processInactiveMindmapMigration();
             case HISTORY_CLEANUP -> new JobResult(null, historyPurge.purgeHistory());
+            case MAP_CONTENT_SWEEP -> mapContentCleanup.sweep();
+            case MAP_CONTENT_RECONCILE -> mapContentCleanup.reconcile();
+            case MAP_CONTENT_MIGRATION -> mapContentMigration.migrate(progress);
+            case MAP_CONTENT_RELEASE_DATABASE -> mapContentMigration.release(progress);
         };
     }
 

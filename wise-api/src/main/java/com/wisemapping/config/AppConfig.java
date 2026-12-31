@@ -134,6 +134,7 @@ public class AppConfig implements WebMvcConfigurer {
                         .requestMatchers("/api/restful/maps/*/metadata").permitAll()
                         .requestMatchers("/api/restful/maps/*/document/xml").permitAll()
                         .requestMatchers("/api/restful/maps/*/document/xml-pub").permitAll()
+                        .requestMatchers("/api/restful/maps/*/document/preview").permitAll()
                         .requestMatchers("/api/restful/users/resetPassword").permitAll()
                         .requestMatchers("/api/restful/users/resetPasswordToken").permitAll()
                         .requestMatchers("/api/restful/users/activation").permitAll()
@@ -278,6 +279,26 @@ public class AppConfig implements WebMvcConfigurer {
         executor.setAllowCoreThreadTimeOut(true);
         // Use CallerRunsPolicy to prevent task rejection and provide backpressure
         // This will cause the calling thread to execute the task if queue is full
+        executor.setRejectedExecutionHandler(new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy());
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(30);
+        executor.initialize();
+        return executor;
+    }
+
+    /**
+     * The sweep of the bucket, on a thread of its own: on that of the other jobs it waited for a move or a release of
+     * the map contents, which last hours, and the objects discarded meanwhile piled up.
+     */
+    @Bean(name = com.wisemapping.scheduler.BatchJobRunner.SWEEP_EXECUTOR)
+    public TaskExecutor mapContentSweepExecutor() {
+        final ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(1);
+        executor.setMaxPoolSize(1);
+        executor.setQueueCapacity(10);
+        executor.setKeepAliveSeconds(10);
+        executor.setThreadNamePrefix("MapContentSweep-");
+        executor.setAllowCoreThreadTimeOut(true);
         executor.setRejectedExecutionHandler(new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy());
         executor.setWaitForTasksToCompleteOnShutdown(true);
         executor.setAwaitTerminationSeconds(30);
