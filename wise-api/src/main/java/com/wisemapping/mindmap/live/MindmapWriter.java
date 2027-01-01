@@ -55,14 +55,18 @@ final class MindmapWriter {
             attribute("backgroundGridSize", canvas.gridSize());
             attribute("backgroundGridColor", canvas.gridColor());
         }
+        if (mindmap.tasksToCentral()) {
+            attribute("tasksToCentral", "true");
+        }
         attribute("version", MindmapReader.VERSION);
-        if (mindmap.branches().isEmpty()) {
+        if (mindmap.branches().isEmpty() && mindmap.stickyNotes().isEmpty()) {
             out.append("/>");
             return;
         }
         out.append('>');
         mindmap.branches().forEach(this::topic);
         mindmap.relationships().stream().filter(mindmap::isWhole).forEach(this::relationship);
+        mindmap.stickyNotes().values().forEach(this::stickyNote);
         out.append("</map>");
     }
 
@@ -102,8 +106,13 @@ final class MindmapWriter {
         attribute("bgColor", topic.text(ContentKey.BACKGROUND_COLOR));
         attribute("brColor", topic.text(ContentKey.BORDER_COLOR));
         attribute("brStyle", topic.text(ContentKey.BORDER_STYLE));
+        attribute("boundary", topic.text(ContentKey.BOUNDARY_STYLE));
+        attribute("boundaryColor", topic.text(ContentKey.BOUNDARY_COLOR));
+        final String boundaryText = topic.text(ContentKey.BOUNDARY_TEXT);
+        attribute("boundaryText", boundaryText == null ? null : withoutInvalid(boundaryText));
         attribute("connStyle", topic.get(ContentKey.CONNECTION_STYLE));
         attribute("connColor", topic.text(ContentKey.CONNECTION_COLOR));
+        attribute("textWidth", topic.get(ContentKey.TEXT_WIDTH));
         attribute("metadata", topic.get(ContentKey.METADATA));
 
         if (!isLong && topic.features().isEmpty() && topic.children().isEmpty()) {
@@ -171,6 +180,25 @@ final class MindmapWriter {
         attribute("strokeColor", relationship.color());
         attribute("strokeStyle", relationship.style());
         out.append("/>");
+    }
+
+    private void stickyNote(@NotNull LiveStickyNote note) {
+        out.append('<').append(MindmapReader.STICKY_NOTE);
+        attribute("id", note.id());
+        attribute("position", note.x() + "," + note.y());
+        final String text = note.text();
+        final boolean isLong = text != null && text.indexOf('\n') != -1;
+        if (text != null && !isLong) {
+            attribute("text", withoutInvalid(text));
+        }
+        attribute("bgColor", note.color() == null ? null : withoutInvalid(note.color()));
+        if (!isLong) {
+            out.append("/>");
+            return;
+        }
+        out.append("><text>");
+        cdata(withoutInvalid(text));
+        out.append("</text></").append(MindmapReader.STICKY_NOTE).append('>');
     }
 
     /** Left out when it has no value. */

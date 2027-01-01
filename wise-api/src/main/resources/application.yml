@@ -276,9 +276,9 @@ app:
   # Admin account with super admin permissions on the API.
   admin:
     user: admin@wisemapping.org
-  # ChatGPT OAuth integration configuration
+  # The MCP server (wisemapping-ai): where a Google or Facebook sign-in that started there goes back to
   chatgpt:
-    ai-base-url: https://ai.wisemapping.com
+    ai-base-url: https://mcp.wisemapping.com
   # STMP email configurations
   mail:
     sender-email: root@localhost
@@ -286,13 +286,17 @@ app:
     enabled: false
   accounts:
     max-inactive: 10  # Maximum total inactive collaborators across all mindmaps
-    #corsAllowedOrigins: https://app.wisemapping.com,https://wisemapping.com,https://dev.wisemapping.com,http://localhost:3000
+    #corsAllowedOrigins: https://app.wisemapping.com,https://wisemapping.com,http://localhost:3000
   # Several people on the same map at once
   collaboration:
     # Everybody who can edit a map does it at the same time. With false, one person at a time edits it and the
     # rest view it. The maps are kept in the memory of the API while they are shared: use one instance only.
     several-editors: true
     alone-seconds: 15  # How long a map stays shared once a single tab is left: a reload does not end it
+    # A shared map is saved this long after its last change, and at the latest this long after the first one not saved.
+    # Each save writes the whole map; what a crash loses meanwhile, the browsers send again.
+    save-delay-seconds: 5
+    max-save-delay-seconds: 30
   # Batch task configuration
   batch:
     spam-user-suspension:

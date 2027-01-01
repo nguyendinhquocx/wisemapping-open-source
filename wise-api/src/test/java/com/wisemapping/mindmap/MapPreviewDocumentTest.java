@@ -41,9 +41,15 @@ class MapPreviewDocumentTest {
     @Test
     void keepsTheVersionAndTheLookOfTheMap() {
         final String xml = "<map layout=\"tree\" name=\"m\" theme=\"prism\" version=\"pela\">"
-                + "<topic bgColor=\"#ff0000\" central=\"true\" fontStyle=\"Arial;12;#000000;bold;;\" id=\"1\" shape=\"line\" text=\"a\"/>"
+                + "<topic bgColor=\"#ff0000\" central=\"true\" fontStyle=\"Arial;12;#000000;bold;;\" id=\"1\" shape=\"line\" text=\"a\" textWidth=\"120\"/>"
                 + "</map>";
         assertEquals(xml, MapPreviewDocument.of(xml).orElseThrow());
+    }
+
+    @Test
+    void keepsTheBoundaries() {
+        final String topics = "<topic central=\"true\" id=\"1\"><topic boundary=\"dashed\" boundaryColor=\"#ff0000\" boundaryText=\"a\" id=\"2\"/></topic>";
+        assertEquals(map(topics), preview(topics));
     }
 
     @Test
@@ -80,6 +86,14 @@ class MapPreviewDocumentTest {
                 + kept + "<relationship destTopicId=\"5\" srcTopicId=\"2\"/>");
         assertTrue(xml.contains(kept));
         assertFalse(xml.contains("destTopicId=\"5\""));
+    }
+
+    @Test
+    void keepsTheStickyNotesAndCountsThem() {
+        final String topic = "<topic central=\"true\" id=\"1\"/>";
+        final String note = "<sticky bgColor=\"#ff0000\" id=\"1\" position=\"1,2\"><text><![CDATA[a\nb]]></text></sticky>";
+        assertEquals(map(topic + note), preview(topic + note));
+        assertTrue(MapPreviewDocument.of(map(topic + note.repeat(MapPreviewDocument.MAX_TOPICS))).isEmpty());
     }
 
     @Test

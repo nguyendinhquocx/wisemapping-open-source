@@ -53,6 +53,7 @@ final class MindmapReader {
     /** The version maps are saved with. */
     static final String VERSION = "tango";
     static final String IMAGE_SHAPE = "image";
+    static final String STICKY_NOTE = "sticky";
 
     private static final String PREVIOUS_VERSION = "pela";
     private static final Set<String> THEMES = Set.of("classic", "prism", "robot", "sunrise", "ocean", "aurora",
@@ -67,6 +68,9 @@ final class MindmapReader {
     private static final String DEFAULT_STROKE = "dashed";
     /** The last LineType. */
     private static final long LAST_LINE = 8;
+    /** The widths a text may wrap at: textWidth.ts. */
+    private static final long MIN_TEXT_WIDTH = 40;
+    private static final long MAX_TEXT_WIDTH = 1000;
     private static final Set<Integer> TASK_STEPS = Set.of(0, 10, 20, 25, 30, 40, 50, 60, 70, 75, 80, 90, 100);
 
     private static final Pattern INTEGER = Pattern.compile("^[\\s\\u00a0\\ufeff]*([+-]?\\d{1,15})(?!\\d)");
@@ -108,6 +112,7 @@ final class MindmapReader {
             readStyle(root);
             readTopics(root);
             readRelationships(root);
+            readStickyNotes(root);
         } catch (IllegalArgumentException e) {
             throw new UnsupportedMapException("Damaged map: " + e.getMessage(), e);
         }
@@ -144,6 +149,7 @@ final class MindmapReader {
             mindmap.setCanvasStyle(new CanvasStyle(attribute(root, "backgroundColor"), pattern,
                     parseInt(attribute(root, "backgroundGridSize")), attribute(root, "backgroundGridColor")));
         }
+        mindmap.setTasksToCentral("true".equals(root.getAttribute("tasksToCentral")));
     }
 
     private void readTopics(@NotNull Element root) {
@@ -190,8 +196,15 @@ final class MindmapReader {
             topic.put(ContentKey.CONNECTION_STYLE, line);
         }
         putText(topic, ContentKey.CONNECTION_COLOR, element.getAttribute("connColor"));
+        final Long textWidth = parseInt(element.getAttribute("textWidth"));
+        if (textWidth != null && textWidth >= MIN_TEXT_WIDTH && textWidth <= MAX_TEXT_WIDTH) {
+            topic.put(ContentKey.TEXT_WIDTH, textWidth);
+        }
         putText(topic, ContentKey.BORDER_COLOR, element.getAttribute("brColor"));
         putKnown(topic, ContentKey.BORDER_STYLE, element.getAttribute("brStyle"), STROKES);
+        putKnown(topic, ContentKey.BOUNDARY_STYLE, element.getAttribute("boundary"), STROKES);
+        putText(topic, ContentKey.BOUNDARY_COLOR, element.getAttribute("boundaryColor"));
+        putText(topic, ContentKey.BOUNDARY_TEXT, element.getAttribute("boundaryText"));
         topic.setOrder(parseInt(element.getAttribute("order")));
         // Some maps were saved with the central topic collapsed.
         topic.setCollapsed(!topic.isCentral() && "true".equals(element.getAttribute("shrink")));
@@ -315,6 +328,50 @@ final class MindmapReader {
                     endArrow == null || "true".equals(endArrow), color.isEmpty() ? null : color,
                     STROKES.contains(style) ? style : DEFAULT_STROKE));
         });
+    }
+
+    /** {@code _loadStickyNotes}. A missing or repeated id gets a new one, that no note of the document has. */
+    private void readStickyNotes(@NotNull Element root) {
+        final List<Element> elements = elementsOf(root).stream()
+                .filter(element -> STICKY_NOTE.equals(element.getTagName()))
+                .toList();
+        final Set<Long> written = new HashSet<>();
+        elements.forEach(element -> written.add(parseInt(element.getAttribute("id"))));
+        final Map<Long, LiveStickyNote> notes = mindmap.stickyNotes();
+        long last = 0;
+        for (final Element element : elements) {
+            Long id = parseInt(element.getAttribute("id"));
+            if (id == null || notes.containsKey(id)) {
+                do {
+                    last++;
+                } while (written.contains(last) || notes.containsKey(last));
+                id = last;
+            } else {
+                last = Math.max(last, id);
+            }
+
+            final String[] position = element.getAttribute("position").split(",", -1);
+            final Long x = parseInt(position[0]);
+            final Long y = position.length > 1 ? parseInt(position[1]) : null;
+            final boolean isPlaced = x != null && y != null;
+            final String color = element.getAttribute("bgColor");
+            mindmap.putStickyNote(new LiveStickyNote(id, isPlaced ? x : 0, isPlaced ? y : 0,
+                    stickyNoteText(element), color.isEmpty() ? null : color));
+        }
+    }
+
+    @Nullable
+    private static String stickyNoteText(@NotNull Element element) {
+        final String line = element.getAttribute("text");
+        if (!line.isEmpty()) {
+            return line;
+        }
+        final String text = elementsOf(element).stream()
+                .filter(child -> "text".equals(child.getTagName()))
+                .findFirst()
+                .map(MindmapReader::characters)
+                .orElse(null);
+        return text == null || text.isEmpty() ? null : text;
     }
 
     @Nullable
